@@ -1,0 +1,14 @@
+{
+  "_comment": "LSU(Logical Slice Unit) 카탈로그 — device 모델명 → LSU 환산값. device-plugin/controller가 K8s 노출 기준으로 소비. lsu/benchmark.py 실측으로 갱신.",
+  "reference_workload": "resnet50_inference_fp16",
+  "unit_img_per_s": 42.16,
+  "unit_source": "calibrated: NVIDIA RTX A6000 = 65 LSU @ 2740.7 img/s (2026-06-18 실측)",
+  "status": "provisional — 기관 기술회의 확정 전",
+  "devices": {
+    "NVIDIA RTX A6000": { "lsu": 65, "throughput_img_s": 2740.7, "measured": true },
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition": { "lsu": 178, "throughput_img_s": 7513.5, "measured": true, "note": "2026-07-16 실측 @232(gpu-node-01), 3회(7422/7534/7514 img/s, 편차~1.5%), 대표값=500iter run" },
+    "NVIDIA A100": { "lsu": 100, "throughput_img_s": null, "measured": false, "note": "PROJECT_CONTEXT 잠정 예시값, 미실측" },
+    "Furiosa Warboy": { "lsu": 17, "unit": "per_PE", "throughput_img_s": 699.2, "measured": true, "bandwidth_lsu": null, "flags": ["int8"], "note": "PE당 값 (내부 시험 실측 699.2 img/s int8 ÷ 42.16 = 16.6 → 17; 내부 시험 재확인 695~708). K8s keti.io/npu 1개=PE 1개와 정렬. fusion(2PE)=×1.38≠×2 — 지연 최적화 모드라 LSU 산정은 PE 단위. bandwidth 축은 측정 불가(null). 정밀도 int8 — GPU 앵커(fp16)와 상이, flags 로 구분 (docs/semantics/lsu.md §2)" }
+  },
+  "default_lsu": 50
+}

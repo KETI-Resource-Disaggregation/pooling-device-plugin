@@ -1,0 +1,189 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# PRISM Device Plugin — LSU+NPU DaemonSet (내부 시험 — 232 실환경 반영판)
+#
+# 내부 시험 초안 → 실환경 갱신 내역:
+#   - nodeSelector: accelerator=nvidia-gpu(가공값) 제거 → kubernetes.io/hostname 로
+#     232 한정. 이유: nvidia.com/gpu.present=true 는 230(control-plane, HAMi 관할)
+#     에도 붙어 있어 DS 가 확산됨 — 공유 클러스터 제약(HAMi 공존) 위반.
+#     gpu.management=keti 라벨은 실존하지 않음 (내부 시험 Phase 0 확인)
+#   - tolerations: blanket NoSchedule 유지 (현재 232 taint 0개 — KubeEdge 전환 때
+#     소거됨. broken/dedicated 개별 항목 불필요)
+#   - controller 를 같은 파드의 사이드카로 (구조 판단: SHM(/dev/shm)·socks 를
+#     hostPath 로 공유하고 127.0.0.1:8090 로컬 통신 — 별도 DS 로 쪼갤 이유 없음.
+#     현행 호스트 배치(별도 프로세스)와 동등, 생명주기만 파드로 묶임)
+#   - SHM v2: 두 컨테이너 모두 host /dev/shm 공유. controller 엔트리포인트가
+#     구 v1(PRSM) SHM 감지 시 명시 제거 후 재생성 (내부 시험 설계)
+#   - libbless/gating_lib: 이미지에 포함(232 현지 재빌드본), plugin 엔트리포인트가
+#     hostPath /var/lib/prism/lib/ 으로 복사 — Allocate 의 hostPath 주입 대상
+#   - kubeconfig: 미지정 → InClusterConfig (ServiceAccount RBAC).
+#     NODE_NAME env 로 자기 노드 한정 (표준 kubelet 전환 후 필수 — 내부 시험)
+#   - profiler(7070) 는 이 DS 에 없음 — resource-pool-manager 와 포트 충돌 없음.
+#     controller 는 8090 (hostNetwork — 호스트 점유 확인 완료)
+#   - image: 로컬 import (ctr -n k8s.io images import) + IfNotPresent
+#     (Docker Hub push 는 내부 바이너리 공개 리스크로 배제 — 내부 시험 Phase 0 결정)
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: prism-device-plugin-lsu
+  namespace: kube-system
+  labels:
+    app: prism-device-plugin-lsu
+spec:
+  selector:
+    matchLabels:
+      app: prism-device-plugin-lsu
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: prism-device-plugin-lsu
+    spec:
+      serviceAccountName: prism-device-plugin-lsu
+      hostNetwork: true
+      priorityClassName: system-node-critical
+      tolerations:
+        - operator: Exists
+          effect: NoSchedule
+      nodeSelector:
+        kubernetes.io/hostname: gpu-node-01
+
+      containers:
+        # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
+        - name: plugin
+          image: prism-device-plugin:exp42
+          imagePullPolicy: IfNotPresent
+          args:
+            - --lsu
+            - --npu
+            - --controller-url=http://127.0.0.1:8090
+            - --catalog=/etc/prism/catalog.json
+            - --bless-so=/var/lib/prism/lib/libbless.so
+            - --bless-sock-dir=/var/lib/prism/socks
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: device-plugin
+              mountPath: /var/lib/kubelet/device-plugins
+            - name: host-dev
+              mountPath: /dev
+            - name: prism-state
+              mountPath: /var/lib/prism
+            - name: nvidia-smi
+              mountPath: /usr/bin/nvidia-smi
+              readOnly: true
+            - name: libnvidia-ml
+              mountPath: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
+              readOnly: true
+            - name: lsu-catalog
+              mountPath: /etc/prism
+              readOnly: true
+
+        # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
+        - name: controller
+          image: prism-device-plugin:exp42
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/prism/entrypoint-controller.sh"]
+          env:
+            - name: PRISM_GROUP
+              value: default
+            # 컨테이너에 nvidia-smi 없음 → 물리 스펙 명시 (232 Pro6000 실측:
+            # SM=188, mem=97887MB — 내부 시험 Phase 0 /status 스냅샷 값)
+            - name: PRISM_CONTROLLER_ARGS
+              value: "--no-mps --sm 188 --mem 97887"
+          volumeMounts:
+            - name: host-shm
+              mountPath: /dev/shm
+            - name: prism-state
+              mountPath: /var/lib/prism
+
+      volumes:
+        - name: device-plugin
+          hostPath:
+            path: /var/lib/kubelet/device-plugins
+        - name: host-dev
+          hostPath:
+            path: /dev
+        - name: host-shm
+          hostPath:
+            path: /dev/shm
+        # libbless.so / gating_lib.so / socks — Allocate hostPath 주입의 실체 경로
+        - name: prism-state
+          hostPath:
+            path: /var/lib/prism
+            type: DirectoryOrCreate
+        - name: nvidia-smi
+          hostPath:
+            path: /usr/bin/nvidia-smi
+            type: File
+        - name: libnvidia-ml
+          hostPath:
+            path: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
+            type: File
+        - name: lsu-catalog
+          configMap:
+            name: prism-lsu-catalog
+
+---
+# LSU 카탈로그 ConfigMap — 정본은 repo `lsu/catalog.json` (benchmark.py 가 갱신).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prism-lsu-catalog
+  namespace: kube-system
+data:
+  catalog.json: |
+    {
+      "_comment": "LSU(Logical Slice Unit) 카탈로그 — device 모델명 → LSU 환산값. device-plugin/controller가 K8s 노출 기준으로 소비. lsu/benchmark.py 실측으로 갱신.",
+      "reference_workload": "resnet50_inference_fp16",
+      "unit_img_per_s": 42.16,
+      "unit_source": "calibrated: NVIDIA RTX A6000 = 65 LSU @ 2740.7 img/s (2026-06-18 실측)",
+      "status": "provisional — 기관 기술회의 확정 전",
+      "devices": {
+        "NVIDIA RTX A6000": { "lsu": 65, "throughput_img_s": 2740.7, "measured": true },
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition": { "lsu": 178, "throughput_img_s": 7513.5, "measured": true, "note": "2026-07-16 실측 @232(gpu-node-01), 3회(7422/7534/7514 img/s, 편차~1.5%), 대표값=500iter run" },
+        "NVIDIA A100": { "lsu": 100, "throughput_img_s": null, "measured": false, "note": "PROJECT_CONTEXT 잠정 예시값, 미실측" },
+        "Furiosa Warboy": { "lsu": 18, "throughput_img_s": null, "measured": false, "note": "NPU, 미실측" }
+      },
+      "default_lsu": 50
+    }
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prism-device-plugin-lsu
+  namespace: kube-system
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prism-device-plugin-lsu
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "patch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prism-device-plugin-lsu
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prism-device-plugin-lsu
+subjects:
+  - kind: ServiceAccount
+    name: prism-device-plugin-lsu
+    namespace: kube-system

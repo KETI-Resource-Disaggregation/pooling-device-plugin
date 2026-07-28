@@ -1,0 +1,578 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
+)
+
+const (
+	// kubeletSocket is the well-known socket path of the kubelet device-plugin manager.
+	kubeletSocket = "/var/lib/kubelet/device-plugins/kubelet.sock"
+
+	// pluginSocketDir is where the plugin places its own gRPC socket.
+	pluginSocketDir = "/var/lib/kubelet/device-plugins"
+
+	// pluginSocketName is the file name of our plugin socket.
+	pluginSocketName = "keti-gpu-slice.sock"
+
+	// shmBasePath is the tmpfs directory that holds POSIX shared memory files.
+	shmBasePath = "/dev/shm"
+
+	// prismGroupID matches the group_id used when prism_controller was started.
+	prismGroupID = "default"
+)
+
+// allocationRecord tracks what was registered in the controller for a device slice
+// so the pod watcher can call Deregister with the correct tenant_idx.
+type allocationRecord struct {
+	tenantIdx int
+}
+
+// DevicePlugin implements the K8s Device Plugin v1beta1 gRPC interface.
+type DevicePlugin struct {
+	// Embed the unimplemented server to satisfy the gRPC interface contract
+	// introduced in newer protoc-gen-go-grpc versions.
+	pluginapi.UnimplementedDevicePluginServer
+
+	resourceName string
+	socketPath   string
+	slicesPerGPU int
+
+	// lsuMode advertises each GPU as `LSU` discrete units (resource
+	// keti.re.kr/lsu) instead of `slicesPerGPU` equal slices.  A pod requests
+	// an integer quantity of LSUs and Allocate maps that quantity to a
+	// proportional virtual-SM / memory / MPS share.  When false the original
+	// fixed-slice behaviour is preserved unchanged.
+	lsuMode bool
+
+	controller *ControllerClient
+	gpus       []GPUInfo
+
+	// blessSO/blessSockDir enable libbless LD_PRELOAD injection on Allocate
+	// (내부 시험 — 시분할 제어 경로). blessSockDir 은 컨테이너 /tmp 로 마운트되어
+	// libbless 제어 소켓(/tmp/bless-<pid>.sock)을 호스트에 노출한다.
+	blessSO      string
+	blessSockDir string
+
+	// devices maps device_id → *pluginapi.Device (authoritative state for ListAndWatch)
+	devices   map[string]*pluginapi.Device
+	devicesMu sync.RWMutex
+
+	// allocations maps device_id → allocationRecord for in-flight allocations
+	allocations sync.Map
+
+	server   *grpc.Server
+	updateCh chan struct{}
+	stopCh   chan struct{}
+	wg       sync.WaitGroup
+}
+
+// NewDevicePlugin initialises the plugin.  It queries the controller for GPU
+// physical specs and enumerates GPUs via nvidia-smi.
+func NewDevicePlugin(
+	resourceName string,
+	slicesPerGPU int,
+	lsuMode bool,
+	controller *ControllerClient,
+	gpus []GPUInfo,
+) *DevicePlugin {
+	p := &DevicePlugin{
+		resourceName: resourceName,
+		socketPath:   filepath.Join(pluginSocketDir, pluginSocketName),
+		slicesPerGPU: slicesPerGPU,
+		lsuMode:      lsuMode,
+		controller:   controller,
+		gpus:         gpus,
+		devices:      make(map[string]*pluginapi.Device),
+		updateCh:     make(chan struct{}, 1),
+		stopCh:       make(chan struct{}),
+	}
+
+	for _, gpu := range gpus {
+		for _, id := range p.deviceIDsForGPU(gpu) {
+			p.devices[id] = &pluginapi.Device{
+				ID:     id,
+				Health: pluginapi.Healthy,
+			}
+		}
+	}
+	return p
+}
+
+// unitsPerGPU returns how many advertised device IDs a GPU exposes:
+// its LSU count in LSU mode, or the fixed slice count otherwise.
+func (p *DevicePlugin) unitsPerGPU(gpu GPUInfo) int {
+	if p.lsuMode {
+		return gpu.LSU
+	}
+	return p.slicesPerGPU
+}
+
+// deviceIDsForGPU enumerates the device IDs advertised for one GPU.
+func (p *DevicePlugin) deviceIDsForGPU(gpu GPUInfo) []string {
+	n := p.unitsPerGPU(gpu)
+	ids := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		if p.lsuMode {
+			ids = append(ids, lsuDeviceID(gpu.Index, i))
+		} else {
+			ids = append(ids, deviceID(gpu.Index, i))
+		}
+	}
+	return ids
+}
+
+// deviceID constructs the canonical device identifier used as both the
+// K8s resource device ID and the PRISM tenant_id (fixed-slice mode).
+func deviceID(gpuIdx, sliceIdx int) string {
+	return fmt.Sprintf("keti-gpu%d-slice%d", gpuIdx, sliceIdx)
+}
+
+// lsuDeviceID constructs the device identifier for one LSU of a GPU.
+func lsuDeviceID(gpuIdx, lsuIdx int) string {
+	return fmt.Sprintf("keti-gpu%d-lsu%d", gpuIdx, lsuIdx)
+}
+
+// parseDeviceID extracts gpuIdx and sliceIdx from a device ID string.
+func parseDeviceID(id string) (gpuIdx, sliceIdx int, err error) {
+	_, err = fmt.Sscanf(id, "keti-gpu%d-slice%d", &gpuIdx, &sliceIdx)
+	return
+}
+
+// parseLSUDeviceID extracts gpuIdx and lsuIdx from an LSU device ID string.
+func parseLSUDeviceID(id string) (gpuIdx, lsuIdx int, err error) {
+	_, err = fmt.Sscanf(id, "keti-gpu%d-lsu%d", &gpuIdx, &lsuIdx)
+	return
+}
+
+// gpuIdxOf returns the physical GPU index that a device ID belongs to,
+// handling both the slice and LSU naming schemes.
+func gpuIdxOf(id string) (int, error) {
+	if g, _, err := parseLSUDeviceID(id); err == nil {
+		return g, nil
+	}
+	g, _, err := parseDeviceID(id)
+	return g, err
+}
+
+// sliceSpec computes the per-allocation virtual resource share for a request of
+// `reqUnits` units on a GPU.  In LSU mode `reqUnits` is the requested LSU count
+// and the GPU's total units is gpu.LSU; otherwise it is one slice out of
+// slicesPerGPU.  Returns virtual SM count, virtual memory (MB) and MPS percent.
+func (p *DevicePlugin) sliceSpec(gpu GPUInfo, reqUnits int) (virtualSM int32, virtualMemMB int32, mpsPct int) {
+	total := p.unitsPerGPU(gpu)
+	if total <= 0 {
+		total = 1
+	}
+	virtualSM = int32(int64(gpu.SmCount) * int64(reqUnits) / int64(total))
+	virtualMemMB = int32(gpu.MemoryMB * int64(reqUnits) / int64(total))
+	mpsPct = 100 * reqUnits / total
+	if mpsPct < 1 {
+		mpsPct = 1
+	}
+	return virtualSM, virtualMemMB, mpsPct
+}
+
+// Start opens the Unix socket, starts the gRPC server, then registers with kubelet.
+func (p *DevicePlugin) Start() error {
+	// Remove stale socket from previous runs.
+	_ = os.Remove(p.socketPath)
+
+	ln, err := net.Listen("unix", p.socketPath)
+	if err != nil {
+		return fmt.Errorf("소켓 생성 실패 (%s): %w", p.socketPath, err)
+	}
+
+	p.server = grpc.NewServer()
+	pluginapi.RegisterDevicePluginServer(p.server, p)
+
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		if err := p.server.Serve(ln); err != nil {
+			select {
+			case <-p.stopCh:
+			default:
+				log.Printf("[plugin] gRPC 서버 오류: %v", err)
+			}
+		}
+	}()
+
+	// Wait briefly for the server to start accepting connections.
+	if err := waitForSocket(p.socketPath, 5*time.Second); err != nil {
+		p.server.Stop()
+		return err
+	}
+
+	if err := p.registerWithKubelet(); err != nil {
+		p.server.Stop()
+		return fmt.Errorf("kubelet 등록 실패: %w", err)
+	}
+
+	log.Printf("[plugin] 준비 완료: resource=%s 슬라이스=%d개",
+		p.resourceName, len(p.devices))
+	return nil
+}
+
+// Stop shuts down the gRPC server and removes the socket.
+func (p *DevicePlugin) Stop() {
+	close(p.stopCh)
+	p.server.Stop()
+	p.wg.Wait()
+	_ = os.Remove(p.socketPath)
+}
+
+// registerWithKubelet dials the kubelet socket and sends the Registration RPC.
+func (p *DevicePlugin) registerWithKubelet() error {
+	conn, err := grpc.NewClient(
+		"unix://"+kubeletSocket,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		return fmt.Errorf("kubelet 소켓 연결 실패: %w", err)
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err = pluginapi.NewRegistrationClient(conn).Register(ctx, &pluginapi.RegisterRequest{
+		Version:      pluginapi.Version,
+		Endpoint:     pluginSocketName,
+		ResourceName: p.resourceName,
+	})
+	return err
+}
+
+// ── gRPC 메서드 ───────────────────────────────────────────────────────────────
+
+func (p *DevicePlugin) GetDevicePluginOptions(
+	_ context.Context, _ *pluginapi.Empty,
+) (*pluginapi.DevicePluginOptions, error) {
+	return &pluginapi.DevicePluginOptions{
+		PreStartRequired:                false,
+		GetPreferredAllocationAvailable: false,
+	}, nil
+}
+
+// ListAndWatch streams the device list to kubelet.  It sends the full list on
+// start and again whenever a health-check tick detects a change.
+func (p *DevicePlugin) ListAndWatch(
+	_ *pluginapi.Empty,
+	stream pluginapi.DevicePlugin_ListAndWatchServer,
+) error {
+	if err := stream.Send(p.buildListResponse()); err != nil {
+		return err
+	}
+
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-p.stopCh:
+			return nil
+		case <-stream.Context().Done():
+			return nil
+		case <-ticker.C:
+			changed := p.refreshHealth()
+			if changed {
+				if err := stream.Send(p.buildListResponse()); err != nil {
+					return err
+				}
+			}
+		case <-p.updateCh:
+			if err := stream.Send(p.buildListResponse()); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (p *DevicePlugin) buildListResponse() *pluginapi.ListAndWatchResponse {
+	p.devicesMu.RLock()
+	defer p.devicesMu.RUnlock()
+
+	resp := &pluginapi.ListAndWatchResponse{}
+	for _, d := range p.devices {
+		resp.Devices = append(resp.Devices, &pluginapi.Device{
+			ID:     d.ID,
+			Health: d.Health,
+		})
+	}
+	return resp
+}
+
+// refreshHealth checks each GPU and updates device health.
+// Returns true when any device health state changed.
+func (p *DevicePlugin) refreshHealth() bool {
+	p.devicesMu.Lock()
+	defer p.devicesMu.Unlock()
+
+	changed := false
+	for _, gpu := range p.gpus {
+		want := pluginapi.Healthy
+		if !IsGPUHealthy(gpu.Index) {
+			want = pluginapi.Unhealthy
+		}
+		for _, id := range p.deviceIDsForGPU(gpu) {
+			if d, ok := p.devices[id]; ok && d.Health != want {
+				d.Health = want
+				changed = true
+				log.Printf("[plugin] GPU%d health 변경: %s", gpu.Index, want)
+			}
+		}
+	}
+	return changed
+}
+
+// IsRegisteredDevice reports whether devID is a canonical(등록에 실제 사용된)
+// device ID. Watcher 가 deregister 대상 선별에 사용 (내부 시험: LSU 모드에서
+// 파드당 N개 ID 중 1개만 등록되므로, 나머지 N-1개 시도는 노이즈였음).
+func (p *DevicePlugin) IsRegisteredDevice(devID string) bool {
+	_, ok := p.allocations.Load(devID)
+	return ok
+}
+
+// ForgetDevice drops the local allocation record after a successful deregister.
+func (p *DevicePlugin) ForgetDevice(devID string) {
+	p.allocations.Delete(devID)
+}
+
+// Allocate is called by kubelet when a pod requests keti.re.kr/gpu-slice.
+//
+// For each container request the method:
+//  1. Parses the device ID to determine the physical GPU index.
+//  2. Computes the per-slice virtual SM count and memory quota.
+//  3. Calls the PRISM controller POST /register to create the SHM alloc slot.
+//  4. Returns env vars and an SHM mount so the container's gating_lib.so can
+//     open the shared state without any additional plumbing.
+func (p *DevicePlugin) Allocate(
+	_ context.Context,
+	reqs *pluginapi.AllocateRequest,
+) (*pluginapi.AllocateResponse, error) {
+	resp := &pluginapi.AllocateResponse{}
+
+	for _, containerReq := range reqs.ContainerRequests {
+		if len(containerReq.DevicesIds) == 0 {
+			return nil, fmt.Errorf("빈 device 요청")
+		}
+
+		// In LSU mode kubelet passes one device ID per requested LSU; all must
+		// belong to the same physical GPU.  In slice mode there is one ID.
+		// reqUnits = number of logical units requested for this container.
+		reqUnits := len(containerReq.DevicesIds)
+		devID := containerReq.DevicesIds[0]
+		gpuIdx, err := gpuIdxOf(devID)
+		if err != nil {
+			return nil, fmt.Errorf("device ID 파싱 실패 (%s): %w", devID, err)
+		}
+		if p.lsuMode {
+			for _, d := range containerReq.DevicesIds {
+				g, e := gpuIdxOf(d)
+				if e != nil || g != gpuIdx {
+					return nil, fmt.Errorf("LSU 요청이 여러 GPU에 걸침 (%v)", containerReq.DevicesIds)
+				}
+			}
+		} else {
+			reqUnits = 1 // slice mode: one slice per container
+		}
+
+		gpu, err := p.findGPU(gpuIdx)
+		if err != nil {
+			return nil, err
+		}
+
+		// Proportional resource share for the requested units.
+		virtualSM, virtualMemMB, mpsPct := p.sliceSpec(gpu, reqUnits)
+
+		// Register with the PRISM controller.
+		// tenant_id is the first device ID — deterministic and unique.
+		tenantIdx, err := p.controller.Register(devID, virtualSM, virtualMemMB, 1.0)
+		if err != nil {
+			return nil, fmt.Errorf("controller 등록 실패 (device=%s): %w", devID, err)
+		}
+
+		log.Printf("[plugin] Allocate: device=%s gpu=%d units=%d sm=%d mem=%dMB mps=%d%% slot=%d",
+			devID, gpuIdx, reqUnits, virtualSM, virtualMemMB, mpsPct, tenantIdx)
+
+		p.allocations.Store(devID, allocationRecord{tenantIdx: tenantIdx})
+
+		// Path of the PRISM shared-memory file on the host.
+		// The container gets it bind-mounted at the same path.
+		shmPath := fmt.Sprintf("%s/prism_%s", shmBasePath, prismGroupID)
+
+		car := &pluginapi.ContainerAllocateResponse{
+			Envs: map[string]string{
+				// Read by gating_lib.so prism_init() constructor.
+				"PRISM_TENANT": devID,
+				"PRISM_GROUP":  prismGroupID,
+				// Read by CUDA MPS daemon to cap SM usage per process.
+				"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": fmt.Sprintf("%d", mpsPct),
+				// Pin the container to the correct physical GPU.
+				"CUDA_VISIBLE_DEVICES": fmt.Sprintf("%d", gpuIdx),
+				// Informational: lets workload code log its allocation.
+				"PRISM_TENANT_IDX":     fmt.Sprintf("%d", tenantIdx),
+				"PRISM_VIRTUAL_SM":     fmt.Sprintf("%d", virtualSM),
+				"PRISM_VIRTUAL_MEM_MB": fmt.Sprintf("%d", virtualMemMB),
+			},
+			Mounts: []*pluginapi.Mount{
+				{
+					// Expose the SHM file so gating_lib.so can call shm_open().
+					HostPath:      shmPath,
+					ContainerPath: shmPath,
+					ReadOnly:      false,
+				},
+			},
+		}
+
+		// libbless LD_PRELOAD 주입 (내부 시험). BLESS_LIMIT_PCT 는 0<v<100 만
+		// 유효(v=100 도 암묵 50% 캡으로 떨어짐 — 내부 시험 §2.3)이므로 99 로 클램프.
+		if p.blessSO != "" {
+			pct := mpsPct
+			if pct >= 100 {
+				pct = 99
+			}
+			if pct < 1 {
+				pct = 1
+			}
+			car.Envs["LD_PRELOAD"] = p.blessSO
+			car.Envs["BLESS_TENANT"] = devID
+			car.Envs["BLESS_LIMIT_PCT"] = fmt.Sprintf("%d", pct)
+			// mem quota 는 libbless 소켓 명령(mem_quota)으로 집행 — env 는 표시용.
+			car.Envs["BLESS_MEM_QUOTA_MB"] = fmt.Sprintf("%d", virtualMemMB)
+			car.Mounts = append(car.Mounts, &pluginapi.Mount{
+				HostPath: p.blessSO, ContainerPath: p.blessSO, ReadOnly: true,
+			})
+			if p.blessSockDir != "" {
+				// 테넌트별 하위 디렉토리를 컨테이너 /tmp 로 — pid 네임스페이스가
+				// 달라도 소켓 파일이 호스트에서 tenant 별로 식별된다.
+				hostDir := filepath.Join(p.blessSockDir, devID)
+				_ = os.MkdirAll(hostDir, 0o777)
+				_ = os.Chmod(hostDir, 0o777)
+				car.Mounts = append(car.Mounts, &pluginapi.Mount{
+					HostPath: hostDir, ContainerPath: "/tmp", ReadOnly: false,
+				})
+			}
+		}
+
+		resp.ContainerResponses = append(resp.ContainerResponses, car)
+	}
+
+	return resp, nil
+}
+
+func (p *DevicePlugin) GetPreferredAllocation(
+	_ context.Context,
+	_ *pluginapi.PreferredAllocationRequest,
+) (*pluginapi.PreferredAllocationResponse, error) {
+	return &pluginapi.PreferredAllocationResponse{}, nil
+}
+
+func (p *DevicePlugin) PreStartContainer(
+	_ context.Context,
+	_ *pluginapi.PreStartContainerRequest,
+) (*pluginapi.PreStartContainerResponse, error) {
+	return &pluginapi.PreStartContainerResponse{}, nil
+}
+
+// DryRun prints exactly what this plugin would advertise to kubelet and how a
+// sample Allocate would map a request — without opening the kubelet socket,
+// without registering with kubelet, and without calling the controller (so it
+// mutates no shared cluster/controller state).  Used for local verification on
+// a shared cluster where deploying the plugin is not desired.
+func (p *DevicePlugin) DryRun(sampleReqUnits int) {
+	log.Printf("[dry-run] ===== LSU 노출 검증 (DRY-RUN, 클러스터 무변경) =====")
+	log.Printf("[dry-run] mode=%s  resource=%s",
+		map[bool]string{true: "LSU", false: "slice"}[p.lsuMode], p.resourceName)
+
+	total := 0
+	for _, gpu := range p.gpus {
+		n := p.unitsPerGPU(gpu)
+		total += n
+		if p.lsuMode {
+			log.Printf("[dry-run] GPU%d %s: LSU=%d (%s)  SM=%d mem=%dMB → 광고 device %d개",
+				gpu.Index, gpu.Name, gpu.LSU, gpu.LSUSource, gpu.SmCount, gpu.MemoryMB, n)
+		} else {
+			log.Printf("[dry-run] GPU%d %s: slices=%d  SM=%d mem=%dMB → 광고 device %d개",
+				gpu.Index, gpu.Name, n, gpu.SmCount, gpu.MemoryMB, n)
+		}
+	}
+	log.Printf("[dry-run] 노드 전체 광고 수량: %s = %d", p.resourceName, total)
+
+	// ListAndWatch 응답 미리보기 (앞 8개만)
+	resp := p.buildListResponse()
+	log.Printf("[dry-run] ListAndWatch: 총 %d개 device, Health=Healthy. 예시 ID:", len(resp.Devices))
+	for i, d := range resp.Devices {
+		if i >= 8 {
+			log.Printf("[dry-run]   ... (+%d more)", len(resp.Devices)-8)
+			break
+		}
+		log.Printf("[dry-run]   - %s", d.ID)
+	}
+
+	// Allocate 시뮬레이션 (controller.Register 호출 안 함)
+	if len(p.gpus) == 0 {
+		return
+	}
+	gpu := p.gpus[0]
+	reqUnits := sampleReqUnits
+	if !p.lsuMode {
+		reqUnits = 1
+	}
+	if reqUnits > p.unitsPerGPU(gpu) {
+		reqUnits = p.unitsPerGPU(gpu)
+	}
+	virtualSM, virtualMemMB, mpsPct := p.sliceSpec(gpu, reqUnits)
+	var reqIDs []string
+	for _, id := range p.deviceIDsForGPU(gpu) {
+		if len(reqIDs) >= reqUnits {
+			break
+		}
+		reqIDs = append(reqIDs, id)
+	}
+	log.Printf("[dry-run] --- Allocate 시뮬레이션: GPU%d 에 %s=%d 요청 ---",
+		gpu.Index, p.resourceName, reqUnits)
+	log.Printf("[dry-run]   요청 device IDs: %v", reqIDs)
+	log.Printf("[dry-run]   → controller POST /register {tenant_id=%s, virtual_sm=%d, virtual_mem_mb=%d, weight=1.0}",
+		reqIDs[0], virtualSM, virtualMemMB)
+	log.Printf("[dry-run]   → 컨테이너 주입 Env:")
+	log.Printf("[dry-run]       PRISM_TENANT=%s  PRISM_GROUP=%s", reqIDs[0], prismGroupID)
+	log.Printf("[dry-run]       CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=%d  CUDA_VISIBLE_DEVICES=%d", mpsPct, gpu.Index)
+	log.Printf("[dry-run]       PRISM_VIRTUAL_SM=%d  PRISM_VIRTUAL_MEM_MB=%d", virtualSM, virtualMemMB)
+	log.Printf("[dry-run]   → 컨테이너 Mount: %s/prism_%s (rw)", shmBasePath, prismGroupID)
+	log.Printf("[dry-run] ===== 검증 종료 (kubelet 등록·controller 변경 없음) =====")
+}
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+func (p *DevicePlugin) findGPU(idx int) (GPUInfo, error) {
+	for _, g := range p.gpus {
+		if g.Index == idx {
+			return g, nil
+		}
+	}
+	return GPUInfo{}, fmt.Errorf("GPU%d 정보 없음", idx)
+}
+
+// waitForSocket polls until the Unix socket path exists or the deadline passes.
+func waitForSocket(path string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("소켓 타임아웃: %s", path)
+}
