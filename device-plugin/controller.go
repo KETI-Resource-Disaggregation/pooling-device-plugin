@@ -166,3 +166,54 @@ func (c *ControllerClient) DeregisterByTenantID(tenantID string) error {
 	}
 	return nil
 }
+
+// ── feeder 라우트 클라이언트 (내부 시험 — NPU 모델 경로 생명주기 자동화) ────────
+
+// feederPost posts a JSON body to a /feeder/* route. 실패는 호출측이 경고 처리
+// (Allocate 를 막지 않는다 — 내부 시험 제약).
+func (c *ControllerClient) feederPost(path string, body map[string]interface{}) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	resp, err := c.client.Post(c.baseURL+path, "application/json",
+		bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("%s → HTTP %d: %s", path, resp.StatusCode, string(b))
+	}
+	return nil
+}
+
+// FeederRegister registers a tenant with the time-credit feeder (resource 태그 포함).
+func (c *ControllerClient) FeederRegister(tenant, sock, logPath string,
+	ratio float64, resource string) error {
+	return c.feederPost("/feeder/register", map[string]interface{}{
+		"tenant": tenant, "sock": sock, "log": logPath,
+		"time_ratio": ratio, "resource": resource})
+}
+
+// FeederArm arms the gate for a tenant.
+func (c *ControllerClient) FeederArm(tenant string) error {
+	return c.feederPost("/feeder/arm", map[string]interface{}{"tenant": tenant})
+}
+
+// FeederRelease releases (unlimited) a tenant's gate.
+func (c *ControllerClient) FeederRelease(tenant string) error {
+	return c.feederPost("/feeder/release", map[string]interface{}{"tenant": tenant})
+}
+
+// FeederDeregister removes a tenant from the feeder (내부 시험 신설 라우트).
+func (c *ControllerClient) FeederDeregister(tenant string) error {
+	return c.feederPost("/feeder/deregister", map[string]interface{}{"tenant": tenant})
+}
+
+// FeederRatios updates target ratios (재분배 정책 B — opt-in).
+func (c *ControllerClient) FeederRatios(ratios map[string]float64, reason string) error {
+	return c.feederPost("/feeder/ratios", map[string]interface{}{
+		"ratios": ratios, "reason": reason})
+}

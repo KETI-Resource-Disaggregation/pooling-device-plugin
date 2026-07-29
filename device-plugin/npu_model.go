@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -50,6 +51,13 @@ type NPUModelPlugin struct {
 	socketPath   string
 	deviceIDs    []string
 
+	// 생명주기 자동화 (내부 시험): Allocate → 프록시 admin register + feeder
+	// register/arm. 실패는 경고만 (Allocate 를 막지 않음 — 파드 기동 우선).
+	controller   *ControllerClient // nil 이면 자동 등록 비활성
+	redistribute bool              // 정책 B opt-in (기본 A=release 만, 내부 시험 Phase 1)
+	allocs       map[string]int    // canonical 슬롯 ID → 슬롯 수 (해제·복원용)
+	allocsMu     sync.Mutex
+
 	server *grpc.Server
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -63,6 +71,7 @@ func NewNPUModelPlugin(model, pe, proxyDir string) *NPUModelPlugin {
 		proxyDir:     proxyDir,
 		resourceName: "keti.io/npu-" + model,
 		socketPath:   filepath.Join(pluginSocketDir, npuModelSocketName),
+		allocs:       make(map[string]int),
 		stopCh:       make(chan struct{}),
 	}
 	for i := 0; i < npuModelSlots; i++ {
@@ -161,6 +170,138 @@ func (p *NPUModelPlugin) ListAndWatch(
 	return nil
 }
 
+// ── 생명주기 자동화 (내부 시험) ─────────────────────────────────────────────────
+
+// adminSend sends a one-way command to the proxy admin socket (UDS DGRAM).
+func (p *NPUModelPlugin) adminSend(msg string) error {
+	conn, err := net.Dial("unixgram", filepath.Join(p.proxyDir, "admin.sock"))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.Write([]byte(msg))
+	return err
+}
+
+// tenantPaths returns the feeder-facing sock/log paths for a tenant
+// (npu-proxy 계약: <proxyDir>/socks/<t>.sock, <proxyDir>/logs/<t>.log).
+func (p *NPUModelPlugin) tenantPaths(tenant string) (string, string) {
+	return filepath.Join(p.proxyDir, "socks", tenant+".sock"),
+		filepath.Join(p.proxyDir, "logs", tenant+".log")
+}
+
+// autoRegister wires a tenant into proxy+feeder: admin register(소켓 선생성)
+// → feeder register(ratio=slots/10, resource=npu) → arm. 오류는 경고 반환만.
+func (p *NPUModelPlugin) autoRegister(tenant string, slots int) {
+	if err := p.adminSend("register " + tenant); err != nil {
+		log.Printf("[npu-model] 경고: 프록시 admin register 실패 (%s): %v", tenant, err)
+	}
+	if p.controller == nil {
+		return
+	}
+	ratio := float64(slots) / float64(npuModelSlots)
+	sock, logPath := p.tenantPaths(tenant)
+	if err := p.controller.FeederRegister(tenant, sock, logPath, ratio, "npu"); err != nil {
+		log.Printf("[npu-model] 경고: feeder register 실패 (%s): %v — 파드 기동은 계속", tenant, err)
+		return
+	}
+	if err := p.controller.FeederArm(tenant); err != nil {
+		log.Printf("[npu-model] 경고: feeder arm 실패 (%s): %v", tenant, err)
+		return
+	}
+	p.allocsMu.Lock()
+	p.allocs[tenant] = slots
+	p.allocsMu.Unlock()
+	log.Printf("[npu-model] 자동 등록: tenant=%s ratio=%.1f (slots=%d)", tenant, ratio, slots)
+}
+
+// CleanupTenant tears a tenant down: feeder release+deregister + 프록시
+// unregister (+정책 B 면 남은 테넌트 재정규화). 부분 실패는 로그만 —
+// 다음 정리 기회(checkpoint 재동기화)에서 복구 가능 (내부 시험 Phase 3).
+func (p *NPUModelPlugin) CleanupTenant(tenant string) {
+	if p.controller != nil {
+		if err := p.controller.FeederRelease(tenant); err != nil {
+			log.Printf("[npu-model] 경고: feeder release 실패 (%s): %v", tenant, err)
+		}
+		if err := p.controller.FeederDeregister(tenant); err != nil {
+			log.Printf("[npu-model] 경고: feeder deregister 실패 (%s): %v", tenant, err)
+		}
+	}
+	if err := p.adminSend("unregister " + tenant); err != nil {
+		log.Printf("[npu-model] 경고: 프록시 unregister 실패 (%s): %v", tenant, err)
+	}
+	p.allocsMu.Lock()
+	delete(p.allocs, tenant)
+	remaining := make(map[string]int, len(p.allocs))
+	for t, n := range p.allocs {
+		remaining[t] = n
+	}
+	p.allocsMu.Unlock()
+	log.Printf("[npu-model] 자동 해제: tenant=%s (정책=%s)", tenant,
+		map[bool]string{true: "B 재정규화", false: "A 계약 유지"}[p.redistribute])
+	// 정책 B (opt-in): 빈 몫을 남은 테넌트가 슬롯 비례로 나눔 (Σslots≤10 은
+	// K8s 가 보장하므로 초과 위험 없음 — 내부 시험 Phase 1)
+	if p.redistribute && p.controller != nil && len(remaining) > 0 {
+		tot := 0
+		for _, n := range remaining {
+			tot += n
+		}
+		ratios := make(map[string]float64, len(remaining))
+		for t, n := range remaining {
+			ratios[t] = float64(n) / float64(tot)
+		}
+		if err := p.controller.FeederRatios(ratios,
+			"npu-model 이탈 재정규화 (정책 B)"); err != nil {
+			log.Printf("[npu-model] 경고: 재정규화 실패: %v", err)
+		}
+	}
+}
+
+// IsSlotRegistered reports whether the canonical slot id is a live tenant.
+func (p *NPUModelPlugin) IsSlotRegistered(id string) bool {
+	p.allocsMu.Lock()
+	defer p.allocsMu.Unlock()
+	_, ok := p.allocs[id]
+	return ok
+}
+
+// RestoreFromCheckpoint re-registers tenants for pods that already hold our
+// slots (DS 재기동 시 controller/feeder/프록시 상태가 함께 초기화되므로 필수 —
+// 내부 시험 Phase 4-5 영속성). checkpoint 는 kubelet 이 소유한 진실이나 파드 삭제
+// 후 엔트리가 지연 정리될 수 있으므로 ★liveUIDs(현재 노드의 비종료 파드)로
+// 필터한다 — stale 엔트리 재등록이 고아 테넌트를 만드는 것을 차단 (내부 시험
+// E2E 에서 실측된 결함의 수정).
+func (p *NPUModelPlugin) RestoreFromCheckpoint(path string, liveUIDs map[string]bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var cp checkpointData
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return
+	}
+	n, stale := 0, 0
+	for _, e := range cp.Data.PodDeviceEntries {
+		if e.ResourceName != p.resourceName {
+			continue
+		}
+		if liveUIDs != nil && !liveUIDs[e.PodUID] {
+			stale++
+			continue
+		}
+		ids := e.allDeviceIDs()
+		if len(ids) == 0 {
+			continue
+		}
+		sort.Strings(ids)
+		p.autoRegister(ids[0], len(ids))
+		n++
+	}
+	if n > 0 || stale > 0 {
+		log.Printf("[npu-model] checkpoint 복원: 재등록 %d건, stale 제외 %d건", n, stale)
+	}
+}
+
 // modelAllocateOne computes envs/mount for one container request.
 // 디바이스 노드는 부여하지 않는다 — PE 는 프록시 소유, 파드는 소켓 클라이언트.
 func (p *NPUModelPlugin) modelAllocateOne(ids []string) (map[string]string, []*pluginapi.Mount, error) {
@@ -204,6 +345,8 @@ func (p *NPUModelPlugin) Allocate(
 		log.Printf("[npu-model] Allocate: slots=%d tenant=%s share=%s (proxy=%s)",
 			len(creq.DevicesIds), envs["KETI_NPU_PROXY_TENANT"],
 			envs["KETI_NPU_PROXY_SHARE"], p.pe)
+		// 내부 시험: 슬롯 → feeder 자동 등록 (실패해도 Allocate 는 성공)
+		p.autoRegister(envs["KETI_NPU_PROXY_TENANT"], len(creq.DevicesIds))
 	}
 	return resp, nil
 }

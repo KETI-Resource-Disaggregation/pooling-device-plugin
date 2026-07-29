@@ -36,6 +36,8 @@ func main() {
 		"프록시 전용 PE (직접 할당 풀에서 제외)")
 	npuProxyDir := flag.String("npu-proxy-dir", "/var/lib/prism/npu",
 		"프록시 소켓 hostPath 디렉토리 (모델 리소스 파드에 마운트)")
+	npuRedistribute := flag.Bool("npu-redistribute", false,
+		"모델 슬롯 테넌트 이탈 시 남은 테넌트 비례 재정규화 (정책 B, 내부 시험 — 기본 A)")
 	blessSO := flag.String("bless-so", "",
 		"libbless.so 호스트 경로 — 지정 시 GPU Allocate 가 LD_PRELOAD 주입 (내부 시험)")
 	blessSockDir := flag.String("bless-sock-dir", "",
@@ -146,6 +148,8 @@ func main() {
 		}
 		if *npuProxyModel != "" {
 			npuModel = NewNPUModelPlugin(*npuProxyModel, *npuProxyPE, *npuProxyDir)
+			npuModel.controller = ctrl          // 내부 시험: feeder 자동 등록
+			npuModel.redistribute = *npuRedistribute
 			if err := npuModel.Start(); err != nil {
 				log.Fatalf("[main] NPU 모델 리소스 시작 실패: %v", err)
 			}
@@ -159,6 +163,13 @@ func main() {
 	} else {
 		// 내부 시험: 등록에 실제 사용된 ID 로만 deregister (watcher 위생)
 		watcher.SetRegistryLookup(plugin.IsRegisteredDevice, plugin.ForgetDevice)
+		// 내부 시험: NPU 모델 슬롯 소멸 자동 정리 + DS 재기동 복원(라이브 파드 필터
+		// — stale checkpoint 엔트리의 고아 재등록 차단)
+		if npuModel != nil {
+			watcher.SetNPUWatch(npuModel.resourceName, npuModel.CleanupTenant)
+			npuModel.RestoreFromCheckpoint(kubeletCheckpointPath,
+				watcher.LivePodUIDs())
+		}
 		watcher.Start()
 		log.Printf("[main] Pod Watcher 시작: checkpoint=%s", kubeletCheckpointPath)
 	}
