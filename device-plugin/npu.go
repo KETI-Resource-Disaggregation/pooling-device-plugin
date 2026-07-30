@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -102,11 +103,21 @@ type NPUPlugin struct {
 	wg     sync.WaitGroup
 }
 
+// ErrNoDirectPEs signals that every PE is proxy-owned (내부 시험 다중 모델) —
+// 구성 오류가 아니라 직접 경로(keti.io/npu) 없음 상태.
+var ErrNoDirectPEs = errors.New("직접 할당 풀이 비었음 (전 PE 가 프록시 전용)")
+
 // NewNPUPlugin discovers PEs under devRoot and prepares the plugin.
 // excludePE (예: "npu0pe0")는 직접 할당 풀에서 제외한다 — 내부 시험 게이트 1(B):
 // 프록시 전용 PE 는 모델별 리소스(npu_model.go)로만 광고해 이중계상을 원천
 // 차단한다 (같은 PE 가 두 리소스 이름으로 계상되면 물리 초과 배치 — 내부 시험 재발 금지).
-func NewNPUPlugin(devRoot, excludePE string) (*NPUPlugin, error) {
+func NewNPUPlugin(devRoot string, excludePEs ...string) (*NPUPlugin, error) {
+	excluded := make(map[string]bool, len(excludePEs))
+	for _, pe := range excludePEs {
+		if pe != "" {
+			excluded[pe] = true
+		}
+	}
 	pes, err := DiscoverNPUPEs(devRoot)
 	if err != nil {
 		return nil, err
@@ -119,7 +130,7 @@ func NewNPUPlugin(devRoot, excludePE string) (*NPUPlugin, error) {
 	}
 	for _, d := range pes {
 		name := fmt.Sprintf("npu%dpe%d", d.NpuIdx, d.PEIdx)
-		if excludePE != "" && name == excludePE {
+		if excluded[name] {
 			log.Printf("[npu] 제외(프록시 전용 PE): %s — 모델별 리소스로만 광고", name)
 			continue
 		}
@@ -127,7 +138,10 @@ func NewNPUPlugin(devRoot, excludePE string) (*NPUPlugin, error) {
 		log.Printf("[npu] 발견: %s (%s)", npuDeviceID(d.NpuIdx, d.PEIdx), d.DevPath)
 	}
 	if len(p.devices) == 0 {
-		return nil, fmt.Errorf("직접 할당 풀이 비었음 (전 PE 제외됨)")
+		// 내부 시험: 다중 모델 구성에서는 전 PE 가 프록시 소유일 수 있다 —
+		// 오류가 아니라 "직접 경로 없음" 상태이므로 센티넬로 구분한다
+		// (호출측이 keti.io/npu 광고를 생략).
+		return nil, ErrNoDirectPEs
 	}
 	return p, nil
 }

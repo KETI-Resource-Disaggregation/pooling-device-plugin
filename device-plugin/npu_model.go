@@ -49,6 +49,7 @@ type NPUModelPlugin struct {
 
 	resourceName string
 	socketPath   string
+	sockName     string // kubelet Register Endpoint (모델별 — 내부 시험)
 	deviceIDs    []string
 
 	// 생명주기 자동화 (내부 시험): Allocate → 프록시 admin register + feeder
@@ -64,13 +65,29 @@ type NPUModelPlugin struct {
 }
 
 // NewNPUModelPlugin prepares the model-resource plugin.
+// 소켓명은 첫 모델(하위호환) = prism-npu-model.sock, 그 외 = 모델별 접미.
 func NewNPUModelPlugin(model, pe, proxyDir string) *NPUModelPlugin {
+	return newNPUModelPluginSock(model, pe, proxyDir, npuModelSocketName)
+}
+
+// NewNPUModelPluginN prepares the i-th model plugin (내부 시험 다중 모델).
+// i==0 은 기존 소켓명을 그대로 써 라이브 교체 시 재등록 노이즈가 없다.
+func NewNPUModelPluginN(model, pe, proxyDir string, i int) *NPUModelPlugin {
+	name := npuModelSocketName
+	if i > 0 {
+		name = fmt.Sprintf("prism-npu-model-%s.sock", model)
+	}
+	return newNPUModelPluginSock(model, pe, proxyDir, name)
+}
+
+func newNPUModelPluginSock(model, pe, proxyDir, sockName string) *NPUModelPlugin {
 	p := &NPUModelPlugin{
 		model:        model,
 		pe:           pe,
 		proxyDir:     proxyDir,
 		resourceName: "keti.io/npu-" + model,
-		socketPath:   filepath.Join(pluginSocketDir, npuModelSocketName),
+		socketPath:   filepath.Join(pluginSocketDir, sockName),
+		sockName:     sockName,
 		allocs:       make(map[string]int),
 		stopCh:       make(chan struct{}),
 	}
@@ -122,7 +139,7 @@ func (p *NPUModelPlugin) Start() error {
 	defer cancel()
 	_, err = pluginapi.NewRegistrationClient(conn).Register(ctx, &pluginapi.RegisterRequest{
 		Version:      pluginapi.Version,
-		Endpoint:     npuModelSocketName,
+		Endpoint:     p.sockName,
 		ResourceName: p.resourceName,
 	})
 	if err != nil {

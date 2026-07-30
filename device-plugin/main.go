@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"log"
 	"os"
@@ -38,6 +39,11 @@ func main() {
 		"프록시 소켓 hostPath 디렉토리 (모델 리소스 파드에 마운트)")
 	npuRedistribute := flag.Bool("npu-redistribute", false,
 		"모델 슬롯 테넌트 이탈 시 남은 테넌트 비례 재정규화 (정책 B, 내부 시험 — 기본 A)")
+	var npuProxies npuProxyList
+	flag.Var(&npuProxies, "npu-proxy",
+		"추가 프록시 PE (반복 가능): model=<이름>,pe=<npuXpeY>[,dir=<hostPath>] — "+
+			"내부 시험 다중 모델. --npu-proxy-model 과 함께 쓰면 그것이 첫 모델. "+
+			"각 모델은 서로 다른 PE 여야 한다(물리 분리 = 이중계상 없음).")
 	blessSO := flag.String("bless-so", "",
 		"libbless.so 호스트 경로 — 지정 시 GPU Allocate 가 LD_PRELOAD 주입 (내부 시험)")
 	blessSockDir := flag.String("bless-sock-dir", "",
@@ -131,28 +137,41 @@ func main() {
 		log.Fatalf("[main] Device Plugin 시작 실패: %v", err)
 	}
 
-	// ── NPU 모듈 (내부 시험 — keti.io/npu PE 단위; 내부 시험 — 프록시 PE 풀 분할) ──
+	// ── NPU 모듈 (내부 시험 — keti.io/npu PE 단위; 내부 시험 — 프록시 PE 풀 분할;
+	//    내부 시험 — 다중 모델: 프록시 PE 를 여러 개 두고 각각 모델 리소스로 광고) ──
 	var npu *NPUPlugin
-	var npuModel *NPUModelPlugin
+	var npuModels []*NPUModelPlugin
 	if *npuMode {
-		excludePE := ""
-		if *npuProxyModel != "" {
-			excludePE = *npuProxyPE // 게이트 1(B): 이중계상 원천 차단
+		proxies, perr := resolveNPUProxies(*npuProxyModel, *npuProxyPE,
+			*npuProxyDir, npuProxies)
+		if perr != nil {
+			log.Fatalf("[main] NPU 프록시 구성 오류: %v", perr)
 		}
-		npu, err = NewNPUPlugin(*npuDevRoot, excludePE)
-		if err != nil {
+		excludePEs := make([]string, 0, len(proxies))
+		for _, pr := range proxies {
+			excludePEs = append(excludePEs, pr.PE) // 게이트 1(B): 이중계상 원천 차단
+		}
+		npu, err = NewNPUPlugin(*npuDevRoot, excludePEs...)
+		if errors.Is(err, ErrNoDirectPEs) {
+			// 다중 모델에서 전 PE 가 프록시 소유 = 정상 구성. 직접 경로만 없다
+			// (내부 시험 트레이드오프 — 모델 수를 늘린 대가로 keti.io/npu 상실).
+			log.Printf("[main] keti.io/npu 광고 생략: 직접 할당 PE 0개 " +
+				"(전 PE 가 프록시 전용 — 다중 모델 구성의 트레이드오프)")
+			npu = nil
+		} else if err != nil {
 			log.Printf("[main] NPU 모듈 비활성 (감지 실패): %v", err)
 			npu = nil
 		} else if err := npu.Start(); err != nil {
 			log.Fatalf("[main] NPU Plugin 시작 실패: %v", err)
 		}
-		if *npuProxyModel != "" {
-			npuModel = NewNPUModelPlugin(*npuProxyModel, *npuProxyPE, *npuProxyDir)
-			npuModel.controller = ctrl          // 내부 시험: feeder 자동 등록
-			npuModel.redistribute = *npuRedistribute
-			if err := npuModel.Start(); err != nil {
-				log.Fatalf("[main] NPU 모델 리소스 시작 실패: %v", err)
+		for i, pr := range proxies {
+			m := NewNPUModelPluginN(pr.Model, pr.PE, pr.Dir, i)
+			m.controller = ctrl // 내부 시험: feeder 자동 등록
+			m.redistribute = *npuRedistribute
+			if err := m.Start(); err != nil {
+				log.Fatalf("[main] NPU 모델 리소스 시작 실패 (%s): %v", pr.Model, err)
 			}
+			npuModels = append(npuModels, m)
 		}
 	}
 
@@ -165,10 +184,9 @@ func main() {
 		watcher.SetRegistryLookup(plugin.IsRegisteredDevice, plugin.ForgetDevice)
 		// 내부 시험: NPU 모델 슬롯 소멸 자동 정리 + DS 재기동 복원(라이브 파드 필터
 		// — stale checkpoint 엔트리의 고아 재등록 차단)
-		if npuModel != nil {
-			watcher.SetNPUWatch(npuModel.resourceName, npuModel.CleanupTenant)
-			npuModel.RestoreFromCheckpoint(kubeletCheckpointPath,
-				watcher.LivePodUIDs())
+		for _, m := range npuModels {
+			watcher.SetNPUWatch(m.resourceName, m.CleanupTenant)
+			m.RestoreFromCheckpoint(kubeletCheckpointPath, watcher.LivePodUIDs())
 		}
 		watcher.Start()
 		log.Printf("[main] Pod Watcher 시작: checkpoint=%s", kubeletCheckpointPath)
@@ -186,8 +204,8 @@ func main() {
 	if npu != nil {
 		npu.Stop()
 	}
-	if npuModel != nil {
-		npuModel.Stop()
+	for _, m := range npuModels {
+		m.Stop()
 	}
 	plugin.Stop()
 	log.Println("[main] 종료 완료")

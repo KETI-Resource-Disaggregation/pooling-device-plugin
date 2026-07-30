@@ -70,9 +70,14 @@ type PodWatcher struct {
 	// NPU 모델 슬롯 추적 (내부 시험): checkpoint 의 ResourceName 으로 식별 —
 	// 디바이스 노드가 없어도 슬롯 ID 가 checkpoint 에 남으므로 GPU 와 동일
 	// 메커니즘으로 소멸 감지가 가능하다 (Phase 0-3 확인).
-	npuResource   string       // 예: keti.io/npu-resnet50 ("" = 비활성)
-	npuCleanup    func(string) // canonical 슬롯 테넌트 정리 콜백
+	npuResource   string       // 예: keti.io/npu-resnet50 ("" = 비활성, 첫 모델)
+	npuCleanup    func(string) // canonical 슬롯 테넌트 정리 콜백 (첫 모델)
+	// 내부 시험 다중 모델: 리소스명 → 정리 콜백. 슬롯 ID 접두가 PE·모델을 담아
+	// 유일하므로 podToNpuSlots 는 모델 구분 없이 공유해도 충돌하지 않는다.
+	npuCleanups   map[string]func(string)
 	podToNpuSlots map[string][]string
+	// podToNpuRes: podUID → 그 파드가 쓴 NPU 모델 리소스명 (정리 콜백 선택용)
+	podToNpuRes map[string]string
 
 	stopCh chan struct{}
 }
@@ -95,6 +100,8 @@ func NewPodWatcher(resourceName string, ctrl *ControllerClient, kubeconfig strin
 		k8sClient:    client,
 		podToDevices:  make(map[string][]string),
 		podToNpuSlots: make(map[string][]string),
+		podToNpuRes:   make(map[string]string),
+		npuCleanups:   make(map[string]func(string)),
 		stopCh:        make(chan struct{}),
 	}, nil
 }
@@ -149,19 +156,22 @@ func (w *PodWatcher) syncCheckpoint() {
 	// Rebuild from checkpoint (only entries for our resources).
 	fresh := make(map[string][]string)
 	freshNpu := make(map[string][]string)
+	freshNpuRes := make(map[string]string)
 	for _, entry := range cp.Data.PodDeviceEntries {
-		switch entry.ResourceName {
-		case w.resourceName:
+		if entry.ResourceName == w.resourceName {
 			fresh[entry.PodUID] = append(fresh[entry.PodUID], entry.allDeviceIDs()...)
-		case w.npuResource:
-			if w.npuResource != "" {
-				freshNpu[entry.PodUID] = append(freshNpu[entry.PodUID],
-					entry.allDeviceIDs()...)
-			}
+			continue
+		}
+		// 내부 시험: 등록된 NPU 모델 리소스 전부 추적 (단일 모델이면 종전과 동일).
+		if w.npuResourceTracked(entry.ResourceName) {
+			freshNpu[entry.PodUID] = append(freshNpu[entry.PodUID],
+				entry.allDeviceIDs()...)
+			freshNpuRes[entry.PodUID] = entry.ResourceName
 		}
 	}
 	w.podToDevices = fresh
 	w.podToNpuSlots = freshNpu
+	w.podToNpuRes = freshNpuRes
 }
 
 // runPodEventWatch uses a K8s Watch to detect pod phase changes.
@@ -250,9 +260,29 @@ func (w *PodWatcher) SetRegistryLookup(isRegistered func(string) bool,
 
 // SetNPUWatch enables NPU model-slot tracking (내부 시험).
 // cleanup 은 canonical 슬롯 ID 1건만 받는다 (내부 시험 위생 — N-1 노이즈 금지).
+// 내부 시험: 다중 모델 — 모델별로 반복 호출하면 리소스별 정리 콜백이 누적된다
+// (npuResource/npuCleanup 단일 필드는 첫 호출 값으로 유지 = 하위호환).
 func (w *PodWatcher) SetNPUWatch(resource string, cleanup func(string)) {
-	w.npuResource = resource
-	w.npuCleanup = cleanup
+	if w.npuCleanups == nil {
+		w.npuCleanups = make(map[string]func(string))
+	}
+	w.npuCleanups[resource] = cleanup
+	if w.npuResource == "" {
+		w.npuResource = resource
+		w.npuCleanup = cleanup
+	}
+}
+
+// npuResourceTracked reports whether the checkpoint entry belongs to any
+// registered NPU model resource (내부 시험 다중 모델).
+func (w *PodWatcher) npuResourceTracked(resource string) bool {
+	if resource == "" {
+		return false
+	}
+	if _, ok := w.npuCleanups[resource]; ok {
+		return true
+	}
+	return resource == w.npuResource && w.npuResource != ""
 }
 
 // deregisterForPod looks up the device IDs assigned to the pod in the
@@ -261,15 +291,24 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 	// NPU 모델 슬롯 정리 (내부 시험) — canonical(정렬 최솟값) 1건만.
 	w.podToDevicesMu.Lock()
 	slots, hasNpu := w.podToNpuSlots[string(pod.UID)]
+	npuRes := w.podToNpuRes[string(pod.UID)]
 	if hasNpu {
 		delete(w.podToNpuSlots, string(pod.UID))
+		delete(w.podToNpuRes, string(pod.UID))
 	}
 	w.podToDevicesMu.Unlock()
-	if hasNpu && len(slots) > 0 && w.npuCleanup != nil {
-		sort.Strings(slots)
-		log.Printf("[watcher] NPU 슬롯 정리: pod=%s/%s tenant=%s (슬롯 %d개)",
-			pod.Namespace, pod.Name, slots[0], len(slots))
-		w.npuCleanup(slots[0])
+	if hasNpu && len(slots) > 0 {
+		// 내부 시험: 그 파드가 쓴 모델 리소스의 콜백으로 라우팅 (미상이면 첫 모델).
+		cleanup := w.npuCleanup
+		if cb, ok := w.npuCleanups[npuRes]; ok && cb != nil {
+			cleanup = cb
+		}
+		if cleanup != nil {
+			sort.Strings(slots)
+			log.Printf("[watcher] NPU 슬롯 정리: pod=%s/%s tenant=%s resource=%s (슬롯 %d개)",
+				pod.Namespace, pod.Name, slots[0], npuRes, len(slots))
+			cleanup(slots[0])
+		}
 	}
 
 	w.podToDevicesMu.Lock()
