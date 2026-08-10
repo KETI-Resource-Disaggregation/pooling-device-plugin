@@ -549,6 +549,9 @@ func (p *DevicePlugin) Allocate(
 				// /tmp/feed.log = 호스트 <blessSockDir>/<devID>/feed.log
 				// (bless_feeder.go 가 등록하는 log 경로와 일치).
 				car.Envs["BLESS_STATS_LOG"] = "/tmp/feed.log"
+				// [내부 시험] 워크로드 클래스 선언(파드 env PRISM_WORKLOAD_CLASS) →
+				// /tmp/class = 호스트 <blessSockDir>/<devID>/class. wirer 쌍 판정용.
+				car.Envs["BLESS_CLASS_LOG"] = "/tmp/class"
 			}
 		}
 

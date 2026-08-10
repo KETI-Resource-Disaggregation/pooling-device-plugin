@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,7 +28,31 @@ type blessFeederWirer struct {
 	interval   time.Duration
 	stopCh     chan struct{}
 	wg         sync.WaitGroup
-	registered map[string]int // devID → 등록에 쓴 ratio(=units)
+	registered map[string]int  // devID → 등록에 쓴 ratio(=units)
+	armed      map[string]bool // devID → 현재 arm 상태(쌍 판정 결과)
+}
+
+// relaxedDecision computes per-tenant arm state by the pair-wise rule
+// (내부 시험 A-0: 격리는 aggressor 에게만, victim 은 풀어준다). 반환: devID→arm(=gate).
+//   · aggressor(compute) 와 victim(memory) 가 ★공존할 때만 victim 을 해제(arm=false).
+//   · 동종(전부 compute 또는 전부 memory) / 미선언 혼재 → 전원 arm(strict, 안전).
+//     이유: memory 만 둘이면 양쪽 해제 = 몫 제어 소멸(A-0 금지).
+func relaxedDecision(classes map[string]string) map[string]bool {
+	hasAgg, hasVic := false, false
+	for _, c := range classes {
+		if c == "compute" {
+			hasAgg = true
+		} else if c == "memory" {
+			hasVic = true
+		}
+	}
+	relaxed := hasAgg && hasVic
+	out := make(map[string]bool, len(classes))
+	for id, c := range classes {
+		// relaxed 성립 && 이 테넌트가 victim(memory) → 해제. 그 외 전부 arm.
+		out[id] = !(relaxed && c == "memory")
+	}
+	return out
 }
 
 func newBlessFeederWirer(sockDir string, ctrl *ControllerClient,
@@ -39,13 +64,30 @@ func newBlessFeederWirer(sockDir string, ctrl *ControllerClient,
 		interval:   2 * time.Second,
 		stopCh:     make(chan struct{}),
 		registered: make(map[string]int),
+		armed:      make(map[string]bool),
 	}
 }
 
-// scanned holds a live tenant's socket path and requested LSU (ratio).
+// scanned holds a live tenant's socket path, requested LSU (ratio), and
+// declared workload class (내부 시험 — "compute"|"memory"|""(미선언)).
 type scanned struct {
 	sock  string
 	units int
+	class string
+}
+
+// readClass reads the declared workload class file (libbless BLESS_CLASS_LOG).
+// 미선언/미기록 = "" → 안전 기본값 strict 로 이어진다.
+func readClass(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, "class"))
+	if err != nil {
+		return ""
+	}
+	c := strings.TrimSpace(string(b))
+	if c == "compute" || c == "memory" {
+		return c
+	}
+	return ""
 }
 
 // scan returns live devIDs (할당됨 + 소켓 존재) with their requested LSU.
@@ -71,7 +113,8 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 		}
 		sock := filepath.Join(w.sockDir, devID, "bless-1.sock")
 		if fi, err := os.Stat(sock); err == nil && fi.Mode()&os.ModeSocket != 0 {
-			out[devID] = scanned{sock: sock, units: u}
+			out[devID] = scanned{sock: sock, units: u,
+				class: readClass(filepath.Join(w.sockDir, devID))}
 		}
 	}
 	return out
@@ -83,27 +126,18 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 // 재계산된다 — 등록 시 raw units 만 넣으면 된다. LSU 가 바뀌면(재할당) ratio 갱신.
 func (w *blessFeederWirer) reconcile() {
 	live := w.scan()
-	// 신규 등록 + arm, 또는 units 변경 시 ratio 갱신
+	// 1) 신규 등록 / ratio 갱신 (LSU 비례)
 	for devID, s := range live {
 		prev, known := w.registered[devID]
-		if known && prev == s.units {
-			continue
-		}
 		logPath := filepath.Join(w.sockDir, devID, "feed.log")
-		ratio := float64(s.units) // LSU 비례 (feeder 가 Σ 정규화)
+		ratio := float64(s.units)
 		if !known {
 			if err := w.ctrl.FeederRegister(devID, s.sock, logPath, ratio, "gpu"); err != nil {
-				log.Printf("[bless-feeder] register 실패 %s: %v (다음 스캔 재시도)", devID, err)
+				log.Printf("[bless-feeder] register 실패 %s: %v (재시도)", devID, err)
 				continue
 			}
-			if err := w.ctrl.FeederArm(devID); err != nil {
-				log.Printf("[bless-feeder] arm 실패 %s: %v", devID, err)
-				continue
-			}
-			log.Printf("[bless-feeder] 자동 등록+arm: %s ratio=%d(LSU 비례, 시간축 가동)", devID, s.units)
-		} else {
-			// units 변경 → ratio 재설정 (feeder /feeder/ratios 는 전체 맵을 받으므로
-			// 단일 갱신은 재등록으로 반영 — register 는 멱등, ratio 만 갱신).
+			log.Printf("[bless-feeder] 자동 등록: %s ratio=%d class=%q", devID, s.units, s.class)
+		} else if prev != s.units {
 			if err := w.ctrl.FeederRegister(devID, s.sock, logPath, ratio, "gpu"); err != nil {
 				log.Printf("[bless-feeder] ratio 갱신 실패 %s: %v", devID, err)
 				continue
@@ -112,13 +146,39 @@ func (w *blessFeederWirer) reconcile() {
 		}
 		w.registered[devID] = s.units
 	}
-	// 사라진 소켓 해제 (파드 종료 = stale 방지). 남은 테넌트 비율은 feeder 정규화가 자동 조정.
+	// 2) ★쌍 판정 (내부 시험): 현재 공존 조합으로 arm/release 재계산. 조합이 바뀌면
+	//    (테넌트 추가·제거) 매 스캔 재평가된다.
+	classes := make(map[string]string, len(live))
+	for devID, s := range live {
+		classes[devID] = s.class
+	}
+	want := relaxedDecision(classes)
+	for devID, arm := range want {
+		if cur, ok := w.armed[devID]; ok && cur == arm {
+			continue // 상태 동일 — 재호출 생략
+		}
+		var err error
+		if arm {
+			err = w.ctrl.FeederArm(devID)
+		} else {
+			err = w.ctrl.FeederRelease(devID) // victim 해제(ungate, Σt>1 relaxed)
+		}
+		if err != nil {
+			log.Printf("[bless-feeder] arm/release 실패 %s: %v", devID, err)
+			continue
+		}
+		w.armed[devID] = arm
+		log.Printf("[bless-feeder] 쌍판정: %s → %s (class=%q)", devID,
+			map[bool]string{true: "arm(gate)", false: "release(victim)"}[arm], classes[devID])
+	}
+	// 3) 사라진 소켓 해제 (파드 종료 = stale 방지)
 	for devID := range w.registered {
 		if _, ok := live[devID]; !ok {
 			if err := w.ctrl.FeederDeregister(devID); err != nil {
 				log.Printf("[bless-feeder] deregister 실패 %s: %v", devID, err)
 			}
 			delete(w.registered, devID)
+			delete(w.armed, devID)
 			log.Printf("[bless-feeder] 자동 해제(소켓 소멸): %s", devID)
 		}
 	}

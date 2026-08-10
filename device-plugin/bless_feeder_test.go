@@ -53,3 +53,50 @@ func TestBlessWirerStaleExclusion(t *testing.T) {
 		t.Error("stale(할당없음) 소켓이 등록 대상에 포함 — units 게이트 실패")
 	}
 }
+
+func TestRelaxedDecision(t *testing.T) {
+	cases := []struct {
+		name    string
+		classes map[string]string
+		want    map[string]bool // devID → arm 기대
+	}{
+		{"이종(compute+memory)→victim 해제",
+			map[string]string{"c": "compute", "m": "memory"},
+			map[string]bool{"c": true, "m": false}}, // memory 해제
+		{"동종 compute→전원 arm(strict)",
+			map[string]string{"c1": "compute", "c2": "compute"},
+			map[string]bool{"c1": true, "c2": true}},
+		{"★동종 memory→전원 arm(A-0: 양쪽 해제 금지=몫 소멸)",
+			map[string]string{"m1": "memory", "m2": "memory"},
+			map[string]bool{"m1": true, "m2": true}},
+		{"미선언 혼재→전원 arm(안전 기본값)",
+			map[string]string{"x": "", "m": "memory"},
+			map[string]bool{"x": true, "m": true}}, // aggressor 없음 → strict
+		{"이종 다수(2c+1m)→memory만 해제",
+			map[string]string{"c1": "compute", "c2": "compute", "m": "memory"},
+			map[string]bool{"c1": true, "c2": true, "m": false}},
+	}
+	for _, c := range cases {
+		got := relaxedDecision(c.classes)
+		for id, w := range c.want {
+			if got[id] != w {
+				t.Errorf("%s: %s arm=%v, 기대 %v", c.name, id, got[id], w)
+			}
+		}
+	}
+}
+
+func TestReadClass(t *testing.T) {
+	d := t.TempDir()
+	os.WriteFile(filepath.Join(d, "class"), []byte("memory\n"), 0o644)
+	if readClass(d) != "memory" {
+		t.Error("memory 클래스 읽기 실패")
+	}
+	os.WriteFile(filepath.Join(d, "class"), []byte("garbage"), 0o644)
+	if readClass(d) != "" {
+		t.Error("무효 클래스는 \"\"(strict) 이어야")
+	}
+	if readClass(t.TempDir()) != "" {
+		t.Error("파일 없으면 \"\"(미선언)")
+	}
+}
