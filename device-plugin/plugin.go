@@ -63,6 +63,10 @@ type DevicePlugin struct {
 	// libbless 제어 소켓(/tmp/bless-<pid>.sock)을 호스트에 노출한다.
 	blessSO      string
 	blessSockDir string
+	// mpsPipeDir enables MPS mode (내부 시험 Part B): 지정 시 Allocate 가 파이프
+	// 디렉토리를 마운트하고 BLESS_SPACE_MODE=mps_env 를 주입한다 — 공간 제한을
+	// MPS 서버가 강제(내부 시험 (B) 구성). 비우면 기존(ctx affinity 폴백) 그대로.
+	mpsPipeDir string
 
 	// devices maps device_id → *pluginapi.Device (authoritative state for ListAndWatch)
 	devices   map[string]*pluginapi.Device
@@ -434,6 +438,26 @@ func (p *DevicePlugin) Allocate(
 					ReadOnly:      false,
 				},
 			},
+		}
+
+		// GPU 디바이스 부여 (내부 시험 Part A — CDI 채택안):
+		// containerd(enable_cdi)가 /var/run/cdi/nvidia.yaml 스펙으로 디바이스
+		// 노드 + 드라이버 라이브러리 + ldcache 훅을 주입한다. runtimeClass·
+		// NVIDIA_VISIBLE_DEVICES 수동 지정 불요. UUID 한정이라 다중 GPU 에서도
+		// 해당 GPU 만 노출된다 (NPU 블록 부여와 대칭 — 경계는 kubelet 응답으로).
+		if gpu.UUID != "" {
+			car.CdiDevices = []*pluginapi.CDIDevice{
+				{Name: fmt.Sprintf("nvidia.com/gpu=%s", gpu.UUID)},
+			}
+		}
+
+		// MPS 모드 (내부 시험 Part B — 독립 롤백: --mps-pipe-dir 제거로 해제):
+		if p.mpsPipeDir != "" {
+			car.Envs["CUDA_MPS_PIPE_DIRECTORY"] = p.mpsPipeDir
+			car.Envs["BLESS_SPACE_MODE"] = "mps_env"
+			car.Mounts = append(car.Mounts, &pluginapi.Mount{
+				HostPath: p.mpsPipeDir, ContainerPath: p.mpsPipeDir, ReadOnly: false,
+			})
 		}
 
 		// libbless LD_PRELOAD 주입 (내부 시험). BLESS_LIMIT_PCT 는 0<v<100 만

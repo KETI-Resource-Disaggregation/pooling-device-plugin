@@ -52,7 +52,7 @@ spec:
       containers:
         # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
         - name: plugin
-          image: prism-device-plugin:exp70
+          image: prism-device-plugin:exp71
           imagePullPolicy: IfNotPresent
           args:
             - --lsu
@@ -63,6 +63,8 @@ spec:
             - --catalog=/etc/prism/catalog.json
             - --bless-so=/var/lib/prism/lib/libbless.so
             - --bless-sock-dir=/var/lib/prism/socks
+            # 내부 시험 Part B: MPS 위임 모드 — 제거하면 Part B 롤백 (ROLLBACK.md)
+            - --mps-pipe-dir=/tmp/nvidia-mps
           env:
             - name: NODE_NAME
               valueFrom:
@@ -89,7 +91,7 @@ spec:
 
         # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
         - name: controller
-          image: prism-device-plugin:exp70
+          image: prism-device-plugin:exp71
           imagePullPolicy: IfNotPresent
           command: ["/opt/prism/entrypoint-controller.sh"]
           env:

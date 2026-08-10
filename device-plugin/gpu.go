@@ -12,6 +12,9 @@ type GPUInfo struct {
 	Index    int
 	Name     string
 	MemoryMB int64
+	// UUID identifies the GPU for CDI device grant (내부 시험 —
+	// "nvidia.com/gpu=<UUID>"). 다중 GPU 에서 =all 과 달리 해당 GPU 만 한정.
+	UUID string
 	// SmCount is populated after querying the PRISM controller.
 	SmCount int32
 	// LSU is the Logical Slice Unit value for this GPU model, resolved from
@@ -27,7 +30,7 @@ type GPUInfo struct {
 func DiscoverGPUs() ([]GPUInfo, error) {
 	out, err := exec.Command(
 		"nvidia-smi",
-		"--query-gpu=index,name,memory.total",
+		"--query-gpu=index,name,memory.total,uuid",
 		"--format=csv,noheader,nounits",
 	).Output()
 	if err != nil {
@@ -40,9 +43,9 @@ func DiscoverGPUs() ([]GPUInfo, error) {
 		if line == "" {
 			continue
 		}
-		// Fields: "0, NVIDIA A100-SXM4-80GB, 81920"
-		parts := strings.SplitN(line, ", ", 3)
-		if len(parts) != 3 {
+		// Fields: "0, NVIDIA A100-SXM4-80GB, 81920, GPU-xxxx"
+		parts := strings.SplitN(line, ", ", 4)
+		if len(parts) != 4 {
 			return nil, fmt.Errorf("nvidia-smi 출력 파싱 실패: %q", line)
 		}
 
@@ -59,6 +62,7 @@ func DiscoverGPUs() ([]GPUInfo, error) {
 			Index:    idx,
 			Name:     strings.TrimSpace(parts[1]),
 			MemoryMB: memMB,
+			UUID:     strings.TrimSpace(parts[3]),
 		})
 	}
 

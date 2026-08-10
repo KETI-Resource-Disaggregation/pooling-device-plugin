@@ -50,6 +50,9 @@ func main() {
 			"각 모델은 서로 다른 PE 여야 한다(물리 분리 = 이중계상 없음).")
 	blessSO := flag.String("bless-so", "",
 		"libbless.so 호스트 경로 — 지정 시 GPU Allocate 가 LD_PRELOAD 주입 (내부 시험)")
+	mpsPipeDir := flag.String("mps-pipe-dir", "",
+		"MPS 파이프 디렉토리 (예: /tmp/nvidia-mps) — 지정 시 GPU Allocate 가 "+
+			"마운트 + BLESS_SPACE_MODE=mps_env 주입 (내부 시험 Part B)")
 	blessSockDir := flag.String("bless-sock-dir", "",
 		"호스트 디렉토리 — 컨테이너 /tmp 로 마운트해 bless 제어 소켓을 호스트에 노출")
 	flag.Parse()
@@ -126,6 +129,11 @@ func main() {
 	plugin := NewDevicePlugin(*resourceName, *slicesPerGPU, *lsuMode, ctrl, gpus)
 	plugin.blessSO = *blessSO
 	plugin.blessSockDir = *blessSockDir
+	plugin.mpsPipeDir = *mpsPipeDir
+	if *mpsPipeDir != "" {
+		log.Printf("[main] MPS 모드 활성: pipe-dir=%s (BLESS_SPACE_MODE=mps_env 주입)",
+			*mpsPipeDir)
+	}
 	if *blessSO != "" {
 		log.Printf("[main] libbless 주입 활성: so=%s sock-dir=%s",
 			*blessSO, *blessSockDir)
