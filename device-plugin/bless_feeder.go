@@ -24,7 +24,10 @@ type blessFeederWirer struct {
 	sockDir string
 	ctrl    *ControllerClient
 	// units(devID) → (요청 LSU, 살아있음). 내부 시험: stale 배제 + LSU 비례 ratio.
-	units      func(devID string) (int, bool)
+	units func(devID string) (int, bool)
+	// physLSU (내부 시험) — 물리 LSU. ratio = 요청LSU/물리LSU (분수 계약 복원,
+	// time_sharing.md §4). 0 이면 안전상 1(분수화 안 함=구 동작).
+	physLSU    int
 	interval   time.Duration
 	stopCh     chan struct{}
 	wg         sync.WaitGroup
@@ -56,11 +59,12 @@ func relaxedDecision(classes map[string]string) map[string]bool {
 }
 
 func newBlessFeederWirer(sockDir string, ctrl *ControllerClient,
-	units func(string) (int, bool)) *blessFeederWirer {
+	units func(string) (int, bool), physLSU int) *blessFeederWirer {
 	return &blessFeederWirer{
 		sockDir:    sockDir,
 		ctrl:       ctrl,
 		units:      units,
+		physLSU:    physLSU,
 		interval:   2 * time.Second,
 		stopCh:     make(chan struct{}),
 		registered: make(map[string]int),
@@ -123,6 +127,17 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 	return out
 }
 
+// ratioOf converts requested LSU to the feeder's fractional ratio (내부 시험
+// 계약 복원): ratio = 요청LSU / 물리LSU. strict(Σreq=물리) → Σratio=1.0 → 각자 몫.
+// relaxed(aggressor만 armed) → Σ<1 → denom 하한 1.0 → aggressor 가 그 분수로 스로틀.
+// 오버커밋(Σreq>물리) → Σratio>1 → 비례 정규화(시분할 흡수). physLSU<=0 이면 구 동작.
+func (w *blessFeederWirer) ratioOf(units int) float64 {
+	if w.physLSU > 0 {
+		return float64(units) / float64(w.physLSU)
+	}
+	return float64(units)
+}
+
 // findBlessSock returns the newest live bless-*.sock in dir, or "".
 func findBlessSock(dir string) string {
 	matches, _ := filepath.Glob(filepath.Join(dir, "bless-*.sock"))
@@ -147,11 +162,11 @@ func findBlessSock(dir string) string {
 // 재계산된다 — 등록 시 raw units 만 넣으면 된다. LSU 가 바뀌면(재할당) ratio 갱신.
 func (w *blessFeederWirer) reconcile() {
 	live := w.scan()
-	// 1) 신규 등록 / ratio 갱신 (LSU 비례)
+	// 1) 신규 등록 / ratio 갱신 (LSU 비례, ★분수 계약: ratio=요청LSU/물리LSU)
 	for devID, s := range live {
 		prev, known := w.registered[devID]
 		logPath := filepath.Join(w.sockDir, devID, "feed.log")
-		ratio := float64(s.units)
+		ratio := w.ratioOf(s.units)
 		if !known {
 			if err := w.ctrl.FeederRegister(devID, s.sock, logPath, ratio, "gpu"); err != nil {
 				log.Printf("[bless-feeder] register 실패 %s: %v (재시도)", devID, err)

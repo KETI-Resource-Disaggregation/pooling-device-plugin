@@ -40,7 +40,7 @@ func TestBlessWirerStaleExclusion(t *testing.T) {
 	w := newBlessFeederWirer(root, nil, func(id string) (int, bool) {
 		u, ok := units[id]
 		return u, ok
-	})
+	}, 178)
 
 	got := w.scan()
 	s, ok := got["keti-gpu0-lsu10"]
@@ -98,5 +98,22 @@ func TestReadClass(t *testing.T) {
 	}
 	if readClass(t.TempDir()) != "" {
 		t.Error("파일 없으면 \"\"(미선언)")
+	}
+}
+
+func TestRatioOf(t *testing.T) {
+	w := newBlessFeederWirer("", nil, nil, 178)
+	// strict 회귀: lsu89 → 0.5 (둘이면 Σ=1.0 → denom 1.0 → 각 duty 0.5 = 구 동작 동일)
+	if got := w.ratioOf(89); got < 0.499 || got > 0.501 {
+		t.Errorf("ratioOf(89)=%v, 기대 ~0.5", got)
+	}
+	// relaxed 단일: aggressor 0.5 → denom 1.0 하한 → 스로틀 0.5 (구: raw 89 → full)
+	if got := w.ratioOf(178); got != 1.0 {
+		t.Errorf("ratioOf(178)=%v, 기대 1.0", got)
+	}
+	// physLSU 0 = 구 동작(raw)
+	w0 := newBlessFeederWirer("", nil, nil, 0)
+	if got := w0.ratioOf(89); got != 89.0 {
+		t.Errorf("physLSU=0 ratioOf(89)=%v, 기대 89(구 동작)", got)
 	}
 }

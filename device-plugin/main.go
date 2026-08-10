@@ -226,7 +226,7 @@ func main() {
 	// 호스트에 노출된다. lsuMode(GPU libbless 경로)에서만 의미.
 	var blessWirer *blessFeederWirer
 	if *lsuMode && *blessSockDir != "" {
-		blessWirer = newBlessFeederWirer(*blessSockDir, ctrl, plugin.RequestedUnits)
+		blessWirer = newBlessFeederWirer(*blessSockDir, ctrl, plugin.RequestedUnits, gpus[0].LSU)
 		blessWirer.Start()
 	}
 
