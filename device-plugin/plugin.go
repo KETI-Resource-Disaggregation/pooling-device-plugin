@@ -36,6 +36,7 @@ const (
 // so the pod watcher can call Deregister with the correct tenant_idx.
 type allocationRecord struct {
 	tenantIdx int
+	units     int // 요청 LSU 수 (내부 시험 — 시간축 auto-arm ratio 를 LSU 비례로)
 }
 
 // DevicePlugin implements the K8s Device Plugin v1beta1 gRPC interface.
@@ -399,6 +400,17 @@ func (p *DevicePlugin) ForgetDevice(devID string) {
 	p.allocations.Delete(devID)
 }
 
+// RequestedUnits returns the requested LSU count for an active allocation
+// (내부 시험 — 시간축 auto-arm ratio). 0,false = 할당 없음(=stale). bless_feeder
+// 가 이걸로 (a) stale 배제 (b) LSU 비례 ratio 를 얻는다.
+func (p *DevicePlugin) RequestedUnits(devID string) (int, bool) {
+	v, ok := p.allocations.Load(devID)
+	if !ok {
+		return 0, false
+	}
+	return v.(allocationRecord).units, true
+}
+
 // Allocate is called by kubelet when a pod requests keti.re.kr/gpu-slice.
 //
 // For each container request the method:
@@ -456,7 +468,7 @@ func (p *DevicePlugin) Allocate(
 		log.Printf("[plugin] Allocate: device=%s gpu=%d units=%d sm=%d mem=%dMB mps=%d%% slot=%d",
 			devID, gpuIdx, reqUnits, virtualSM, virtualMemMB, mpsPct, tenantIdx)
 
-		p.allocations.Store(devID, allocationRecord{tenantIdx: tenantIdx})
+		p.allocations.Store(devID, allocationRecord{tenantIdx: tenantIdx, units: reqUnits})
 
 		// Path of the PRISM shared-memory file on the host.
 		// The container gets it bind-mounted at the same path.

@@ -35,14 +35,21 @@ func TestBlessWirerStaleExclusion(t *testing.T) {
 	cStale := mkSock(t, root, "keti-gpu0-lsu99")
 	cStale.Close() // 파일은 남고 리스너는 없음
 
-	live := map[string]bool{"keti-gpu0-lsu10": true} // lsu99 는 할당 없음
-	w := newBlessFeederWirer(root, nil, func(id string) bool { return live[id] })
+	// lsu10 = 할당 89LSU, lsu99 = 할당 없음(stale)
+	units := map[string]int{"keti-gpu0-lsu10": 89}
+	w := newBlessFeederWirer(root, nil, func(id string) (int, bool) {
+		u, ok := units[id]
+		return u, ok
+	})
 
 	got := w.scan()
-	if _, ok := got["keti-gpu0-lsu10"]; !ok {
+	s, ok := got["keti-gpu0-lsu10"]
+	if !ok {
 		t.Error("live 테넌트가 scan 에서 누락")
+	} else if s.units != 89 {
+		t.Errorf("ratio 용 units=%d, 기대 89(LSU 비례)", s.units)
 	}
 	if _, ok := got["keti-gpu0-lsu99"]; ok {
-		t.Error("stale(할당없음) 소켓이 등록 대상에 포함 — isLive 게이트 실패")
+		t.Error("stale(할당없음) 소켓이 등록 대상에 포함 — units 게이트 실패")
 	}
 }
