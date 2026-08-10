@@ -52,11 +52,13 @@ spec:
       containers:
         # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
         - name: plugin
-          image: prism-device-plugin:exp42
+          image: prism-device-plugin:exp70
           imagePullPolicy: IfNotPresent
           args:
             - --lsu
-            - --npu
+            # 내부 시험: Warboy(--npu) 광고 제거(RNGD 교체 방침) → RNGD PE 광고로 대체.
+            # keti.re.kr/npu-pe = 8, 정렬 블록 {1,2,4,8} 은 Allocate 가 강제.
+            - --rngd
             - --controller-url=http://127.0.0.1:8090
             - --catalog=/etc/prism/catalog.json
             - --bless-so=/var/lib/prism/lib/libbless.so
@@ -87,7 +89,7 @@ spec:
 
         # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
         - name: controller
-          image: prism-device-plugin:exp42
+          image: prism-device-plugin:exp70
           imagePullPolicy: IfNotPresent
           command: ["/opt/prism/entrypoint-controller.sh"]
           env:

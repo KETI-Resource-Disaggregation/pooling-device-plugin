@@ -28,6 +28,10 @@ func main() {
 		"kubeconfig 경로 (비어있으면 in-cluster ServiceAccount 사용)")
 	npuMode := flag.Bool("npu", false,
 		"NPU 모듈 활성화: Warboy PE 단위로 keti.io/npu 광고 (내부 시험)")
+	rngdMode := flag.Bool("rngd", false,
+		"RNGD 모듈 활성화: PE 단위로 keti.re.kr/npu-pe 광고 (내부 시험)")
+	rngdDevRoot := flag.String("rngd-dev-root", "/dev/rngd",
+		"RNGD 디바이스 노드 루트 (테스트용)")
 	npuDevRoot := flag.String("npu-dev-root", "/dev",
 		"NPU 디바이스 노드 루트 (테스트용)")
 	npuProxyModel := flag.String("npu-proxy-model", "",
@@ -175,6 +179,18 @@ func main() {
 		}
 	}
 
+	// ── RNGD 모듈 (내부 시험 — keti.re.kr/npu-pe PE 단위, 정렬 블록 강제) ────────
+	var rngd *RNGDPlugin
+	if *rngdMode {
+		rngd, err = NewRNGDPlugin(*rngdDevRoot)
+		if err != nil {
+			log.Printf("[main] RNGD 모듈 비활성 (감지 실패): %v", err)
+			rngd = nil
+		} else if err := rngd.Start(); err != nil {
+			log.Fatalf("[main] RNGD Plugin 시작 실패: %v", err)
+		}
+	}
+
 	// ── Pod Watcher 시작 (deregister 담당) ───────────────────────────────────
 	watcher, err := NewPodWatcher(*resourceName, ctrl, *kubeconfig)
 	if err != nil {
@@ -203,6 +219,9 @@ func main() {
 	}
 	if npu != nil {
 		npu.Stop()
+	}
+	if rngd != nil {
+		rngd.Stop()
 	}
 	for _, m := range npuModels {
 		m.Stop()
