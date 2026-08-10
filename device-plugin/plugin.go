@@ -58,6 +58,10 @@ type DevicePlugin struct {
 	controller *ControllerClient
 	gpus       []GPUInfo
 
+	// ocFactor (내부 시험 이중제수) — 광고 LSU = 물리 LSU × ocFactor. 광고·메모리
+	// 제수는 광고 LSU, 컴퓨트 pct 제수는 물리 LSU. 1.0 = 오버커밋 없음(기본).
+	ocFactor float64
+
 	// blessSO/blessSockDir enable libbless LD_PRELOAD injection on Allocate
 	// (내부 시험 — 시분할 제어 경로). blessSockDir 은 컨테이너 /tmp 로 마운트되어
 	// libbless 제어 소켓(/tmp/bless-<pid>.sock)을 호스트에 노출한다.
@@ -97,27 +101,56 @@ func NewDevicePlugin(
 		lsuMode:      lsuMode,
 		controller:   controller,
 		gpus:         gpus,
+		ocFactor:     1.0,
 		devices:      make(map[string]*pluginapi.Device),
 		updateCh:     make(chan struct{}, 1),
 		stopCh:       make(chan struct{}),
 	}
 
-	for _, gpu := range gpus {
-		for _, id := range p.deviceIDsForGPU(gpu) {
-			p.devices[id] = &pluginapi.Device{
-				ID:     id,
-				Health: pluginapi.Healthy,
-			}
-		}
-	}
+	p.rebuildDevices()
 	return p
 }
 
-// unitsPerGPU returns how many advertised device IDs a GPU exposes:
-// its LSU count in LSU mode, or the fixed slice count otherwise.
-func (p *DevicePlugin) unitsPerGPU(gpu GPUInfo) int {
+// SetOvercommitFactor updates the factor and rebuilds the advertised device set
+// (내부 시험 — factor 는 catalog 로드 후 설정되므로 광고 device 맵을 다시 만든다).
+func (p *DevicePlugin) SetOvercommitFactor(f float64) {
+	if f > 0 {
+		p.ocFactor = f
+	}
+	p.rebuildDevices()
+}
+
+// rebuildDevices repopulates the advertised device map from current gpus+ocFactor.
+func (p *DevicePlugin) rebuildDevices() {
+	p.devicesMu.Lock()
+	defer p.devicesMu.Unlock()
+	p.devices = make(map[string]*pluginapi.Device)
+	for _, gpu := range p.gpus {
+		for _, id := range p.deviceIDsForGPU(gpu) {
+			p.devices[id] = &pluginapi.Device{ID: id, Health: pluginapi.Healthy}
+		}
+	}
+}
+
+// physicalUnits returns the GPU's measured physical LSU (컴퓨트 pct 제수).
+// 이것이 컴퓨트 100% 의 기준 — ΣreqUnits 가 이걸 넘으면 Σpct>100%(오버커밋).
+func (p *DevicePlugin) physicalUnits(gpu GPUInfo) int {
 	if p.lsuMode {
 		return gpu.LSU
+	}
+	return p.slicesPerGPU
+}
+
+// unitsPerGPU returns how many advertised device IDs a GPU exposes (광고 LSU).
+// LSU 모드에서 광고 LSU = round(물리 LSU × ocFactor) — factor>1 이면 물리보다
+// 많이 광고(오버커밋). 광고량과 메모리 quota 제수가 이 값이다.
+func (p *DevicePlugin) unitsPerGPU(gpu GPUInfo) int {
+	if p.lsuMode {
+		n := int(float64(gpu.LSU)*p.ocFactor + 0.5)
+		if n < 1 {
+			n = 1
+		}
+		return n
 	}
 	return p.slicesPerGPU
 }
@@ -174,16 +207,29 @@ func gpuIdxOf(id string) (int, error) {
 // and the GPU's total units is gpu.LSU; otherwise it is one slice out of
 // slicesPerGPU.  Returns virtual SM count, virtual memory (MB) and MPS percent.
 func (p *DevicePlugin) sliceSpec(gpu GPUInfo, reqUnits int) (virtualSM int32, virtualMemMB int32, mpsPct int) {
-	total := p.unitsPerGPU(gpu)
-	if total <= 0 {
-		total = 1
+	// ★이중제수 (내부 시험 §Part A): 컴퓨트(pct·SM)는 물리 LSU 로, 메모리는 광고 LSU 로.
+	phys := p.physicalUnits(gpu) // 컴퓨트 100% 기준 (물리)
+	adv := p.unitsPerGPU(gpu)    // 메모리 안전 기준 (광고 = 물리×factor)
+	if phys <= 0 {
+		phys = 1
 	}
-	virtualSM = int32(int64(gpu.SmCount) * int64(reqUnits) / int64(total))
-	virtualMemMB = int32(gpu.MemoryMB * int64(reqUnits) / int64(total))
-	mpsPct = 100 * reqUnits / total
+	if adv <= 0 {
+		adv = 1
+	}
+	// 컴퓨트: 물리 기준 비례. ΣreqUnits 는 광고 LSU(=물리×factor)까지 admit 되므로
+	// Σpct 는 100×factor% 까지 오른다 = 오버커밋의 실체. ★버그 아님 — Σ>100% 정상
+	// (누가 클램프하면 오버커밋이 사라진다, 내부 시험 §Part A). 단 개별 테넌트의 pct 는
+	// MPS 유효 범위(1~100)로 클램프한다(단일 클라이언트가 >100% 는 무의미).
+	virtualSM = int32(int64(gpu.SmCount) * int64(reqUnits) / int64(phys))
+	mpsPct = 100 * reqUnits / phys
+	if mpsPct > 100 {
+		mpsPct = 100
+	}
 	if mpsPct < 1 {
 		mpsPct = 1
 	}
+	// 메모리: 광고 기준 비례 → Σ(모든 테넌트) ≤ 물리 메모리 항상 성립(초과 불가).
+	virtualMemMB = int32(gpu.MemoryMB * int64(reqUnits) / int64(adv))
 	return virtualSM, virtualMemMB, mpsPct
 }
 
@@ -487,6 +533,10 @@ func (p *DevicePlugin) Allocate(
 				car.Mounts = append(car.Mounts, &pluginapi.Mount{
 					HostPath: hostDir, ContainerPath: "/tmp", ReadOnly: false,
 				})
+				// [내부 시험] time_stats 파일 발화 → feeder occupancy. 컨테이너
+				// /tmp/feed.log = 호스트 <blessSockDir>/<devID>/feed.log
+				// (bless_feeder.go 가 등록하는 log 경로와 일치).
+				car.Envs["BLESS_STATS_LOG"] = "/tmp/feed.log"
 			}
 		}
 

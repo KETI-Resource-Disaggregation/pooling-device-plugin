@@ -26,6 +26,12 @@ type LSUCatalog struct {
 	Status            string                   `json:"status"`
 	Devices           map[string]catalogDevice `json:"devices"`
 	DefaultLSU        int                      `json:"default_lsu"`
+	// OvercommitFactor (내부 시험) — 광고 LSU = 물리 LSU × factor. factor>1 이면
+	// K8s 에 물리보다 많은 논리 LSU 를 광고한다(오버커밋). 컴퓨트 pct 는 물리 LSU
+	// 기준(Σ가 100% 초과 가능 = 오버커밋의 실체), 메모리 quota 는 광고 LSU 기준
+	// (Σ가 물리를 절대 초과 안 함 — 내부 시험 §4). 값은 catalog 설정이며 코드 상수 금지
+	// (내부 시험 §0 — 1.5·267 을 박지 말 것). 미지정=1.0(내부 시험 동일 동작).
+	OvercommitFactor float64 `json:"overcommit_factor"`
 }
 
 // LoadCatalog reads and parses the LSU catalog JSON.
@@ -40,6 +46,9 @@ func LoadCatalog(path string) (*LSUCatalog, error) {
 	}
 	if c.DefaultLSU <= 0 {
 		c.DefaultLSU = 50
+	}
+	if c.OvercommitFactor <= 0 {
+		c.OvercommitFactor = 1.0 // 미지정/0 = 오버커밋 없음 (물리=광고)
 	}
 	return &c, nil
 }

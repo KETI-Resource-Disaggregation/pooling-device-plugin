@@ -52,7 +52,7 @@ spec:
       containers:
         # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
         - name: plugin
-          image: prism-device-plugin:exp71
+          image: prism-device-plugin:exp73
           imagePullPolicy: IfNotPresent
           args:
             - --lsu
@@ -91,7 +91,7 @@ spec:
 
         # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
         - name: controller
-          image: prism-device-plugin:exp71
+          image: prism-device-plugin:exp73
           imagePullPolicy: IfNotPresent
           command: ["/opt/prism/entrypoint-controller.sh"]
           env:
@@ -155,7 +155,8 @@ data:
         "NVIDIA A100": { "lsu": 100, "throughput_img_s": null, "measured": false, "note": "PROJECT_CONTEXT 잠정 예시값, 미실측" },
         "Furiosa Warboy": { "lsu": 18, "throughput_img_s": null, "measured": false, "note": "NPU, 미실측" }
       },
-      "default_lsu": 50
+      "default_lsu": 50,
+      "overcommit_factor": 1.0
     }
 
 ---

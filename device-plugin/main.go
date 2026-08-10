@@ -127,6 +127,11 @@ func main() {
 
 	// ── Device Plugin 생성 ────────────────────────────────────────────────────
 	plugin := NewDevicePlugin(*resourceName, *slicesPerGPU, *lsuMode, ctrl, gpus)
+	if *lsuMode && catalog != nil && catalog.OvercommitFactor > 0 {
+		plugin.SetOvercommitFactor(catalog.OvercommitFactor) // 광고 device 맵 재생성
+		log.Printf("[main] 오버커밋 factor=%.2f (물리 LSU→광고 LSU ×factor; "+
+			"컴퓨트 pct÷물리, 메모리 quota÷광고 — Σpct>100%% 정상)", plugin.ocFactor)
+	}
 	plugin.blessSO = *blessSO
 	plugin.blessSockDir = *blessSockDir
 	plugin.mpsPipeDir = *mpsPipeDir
@@ -216,12 +221,24 @@ func main() {
 		log.Printf("[main] Pod Watcher 시작: checkpoint=%s", kubeletCheckpointPath)
 	}
 
+	// ── GPU 시간축 자동 배선 (내부 시험 Part B) ─────────────────────────────────
+	// bless 제어 소켓 감지 → feeder register+arm. blessSockDir 이 있어야 소켓이
+	// 호스트에 노출된다. lsuMode(GPU libbless 경로)에서만 의미.
+	var blessWirer *blessFeederWirer
+	if *lsuMode && *blessSockDir != "" {
+		blessWirer = newBlessFeederWirer(*blessSockDir, ctrl, plugin.IsRegisteredDevice)
+		blessWirer.Start()
+	}
+
 	// ── 종료 시그널 대기 ──────────────────────────────────────────────────────
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	<-sig
 
 	log.Println("[main] 종료 신호 수신 — 정리 중...")
+	if blessWirer != nil {
+		blessWirer.Stop()
+	}
 	if watcher != nil {
 		watcher.Stop()
 	}
