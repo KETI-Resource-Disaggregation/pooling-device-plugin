@@ -111,13 +111,34 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 		if !live || u <= 0 {
 			continue
 		}
-		sock := filepath.Join(w.sockDir, devID, "bless-1.sock")
-		if fi, err := os.Stat(sock); err == nil && fi.Mode()&os.ModeSocket != 0 {
+		// ★내부 시험: bless-*.sock glob. libbless 소켓명은 컨테이너 PID(getpid())로
+		// 결정 — 워크로드가 pid 1 이 아니면(예: `bash -c "python ..."` 에서 python
+		// 은 bash 의 자식) bless-1.sock 이 아니다. bless-1.sock 하드코딩은 그런
+		// 워크로드(실 추론 등)를 놓쳐 무게이트가 됐다. 소켓 파일 아무거나 매칭.
+		if sock := findBlessSock(filepath.Join(w.sockDir, devID)); sock != "" {
 			out[devID] = scanned{sock: sock, units: u,
 				class: readClass(filepath.Join(w.sockDir, devID))}
 		}
 	}
 	return out
+}
+
+// findBlessSock returns the newest live bless-*.sock in dir, or "".
+func findBlessSock(dir string) string {
+	matches, _ := filepath.Glob(filepath.Join(dir, "bless-*.sock"))
+	var best string
+	var bestT int64
+	for _, p := range matches {
+		fi, err := os.Stat(p)
+		if err != nil || fi.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		if mt := fi.ModTime().UnixNano(); mt >= bestT { // 최신 소켓(재기동 대비)
+			bestT = mt
+			best = p
+		}
+	}
+	return best
 }
 
 // reconcile registers newly-seen sockets and deregisters vanished ones.

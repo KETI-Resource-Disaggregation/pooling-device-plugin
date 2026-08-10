@@ -52,7 +52,7 @@ spec:
       containers:
         # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
         - name: plugin
-          image: prism-device-plugin:exp75
+          image: prism-device-plugin:exp76
           imagePullPolicy: IfNotPresent
           args:
             - --lsu
@@ -91,7 +91,7 @@ spec:
 
         # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
         - name: controller
-          image: prism-device-plugin:exp75
+          image: prism-device-plugin:exp76
           imagePullPolicy: IfNotPresent
           command: ["/opt/prism/entrypoint-controller.sh"]
           env:
