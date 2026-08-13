@@ -1,0 +1,22 @@
+# PRISM DCGM 메트릭 (내부 시험 — standalone dcgm-exporter). 표준 gpu-operator 전체 대신
+#   dcgm-exporter만 상주: 이중계상·CDI 충돌 위험 없이 device-level DCGM 메트릭(외부 모니터링 계층 A-4).
+#   GPU 접근 = keti.re.kr/lsu:1(CDI 주입, 신뢰) — monitoring이 슬라이스 1 소비.
+#   ⚠️ MPS 하 device-level만(프로세스 귀속 불가, 내부 시험) — 슬라이스 점유는 prism 회계로.
+#   ※ lsu:1 소비 → axis relaxed 테스트를 2×89=178→2×80 으로 완화(인프라 오버헤드 대비).
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: dcgm-exporter, namespace: kube-system, labels: {app: dcgm-exporter}}
+spec:
+  selector: {matchLabels: {app: dcgm-exporter}}
+  template:
+    metadata: {labels: {app: dcgm-exporter}}
+    spec:
+      nodeSelector: {keti.re.kr/node-role: edge}
+      tolerations: [{operator: Exists}]
+      containers:
+        - name: dcgm
+          image: nvcr.io/nvidia/k8s/dcgm-exporter:4.5.3-4.8.2-distroless
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 9400, name: metrics}]
+          securityContext: {capabilities: {add: ["SYS_ADMIN"]}}
+          resources: {limits: {keti.re.kr/lsu: "1"}}
