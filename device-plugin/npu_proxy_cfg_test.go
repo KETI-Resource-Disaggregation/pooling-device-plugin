@@ -8,15 +8,15 @@ import (
 	"testing"
 )
 
-const defDir = "/var/lib/prism/npu"
+const defDir = "/var/lib/kraken/npu"
 
 func TestNPUProxyListSet(t *testing.T) {
 	var l npuProxyList
-	if err := l.Set("model=efficientnet_b0,pe=npu0pe1,dir=/var/lib/prism/npu-eff"); err != nil {
+	if err := l.Set("model=efficientnet_b0,pe=npu0pe1,dir=/var/lib/kraken/npu-eff"); err != nil {
 		t.Fatalf("파싱 실패: %v", err)
 	}
 	if len(l) != 1 || l[0].Model != "efficientnet_b0" || l[0].PE != "npu0pe1" ||
-		l[0].Dir != "/var/lib/prism/npu-eff" {
+		l[0].Dir != "/var/lib/kraken/npu-eff" {
 		t.Fatalf("파싱 결과 불일치: %+v", l)
 	}
 	if err := l.Set("pe=npu0pe1"); err == nil {
@@ -44,7 +44,7 @@ func TestResolveLegacyOnly(t *testing.T) {
 
 func TestResolveMultiModel(t *testing.T) {
 	extra := npuProxyList{{Model: "efficientnet_b0", PE: "npu0pe1",
-		Dir: "/var/lib/prism/npu-eff"}}
+		Dir: "/var/lib/kraken/npu-eff"}}
 	got, err := resolveNPUProxies("resnet50", "npu0pe0", defDir, extra)
 	if err != nil {
 		t.Fatalf("오류: %v", err)

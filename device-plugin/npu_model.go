@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	npuModelSocketName = "prism-npu-model.sock"
+	npuModelSocketName = "kraken-npu-model.sock"
 	npuModelSlots      = 10 // 슬롯 1개 = duty 0.1 의향 (시간 몫 표현 단위)
 )
 
@@ -65,7 +65,7 @@ type NPUModelPlugin struct {
 }
 
 // NewNPUModelPlugin prepares the model-resource plugin.
-// 소켓명은 첫 모델(하위호환) = prism-npu-model.sock, 그 외 = 모델별 접미.
+// 소켓명은 첫 모델(하위호환) = kraken-npu-model.sock, 그 외 = 모델별 접미.
 func NewNPUModelPlugin(model, pe, proxyDir string) *NPUModelPlugin {
 	return newNPUModelPluginSock(model, pe, proxyDir, npuModelSocketName)
 }
@@ -75,7 +75,7 @@ func NewNPUModelPlugin(model, pe, proxyDir string) *NPUModelPlugin {
 func NewNPUModelPluginN(model, pe, proxyDir string, i int) *NPUModelPlugin {
 	name := npuModelSocketName
 	if i > 0 {
-		name = fmt.Sprintf("prism-npu-model-%s.sock", model)
+		name = fmt.Sprintf("kraken-npu-model-%s.sock", model)
 	}
 	return newNPUModelPluginSock(model, pe, proxyDir, name)
 }

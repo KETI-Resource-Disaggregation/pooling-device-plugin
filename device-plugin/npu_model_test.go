@@ -61,7 +61,7 @@ func TestExcludeAllFails(t *testing.T) {
 
 // 모델 리소스: 슬롯 광고 구성.
 func TestModelSlots(t *testing.T) {
-	p := NewNPUModelPlugin("resnet50", "npu0pe0", "/var/lib/prism/npu")
+	p := NewNPUModelPlugin("resnet50", "npu0pe0", "/var/lib/kraken/npu")
 	if p.resourceName != "keti.io/npu-resnet50" {
 		t.Fatalf("리소스명: %s", p.resourceName)
 	}
@@ -72,7 +72,7 @@ func TestModelSlots(t *testing.T) {
 
 // 모델 Allocate: 디바이스 노드 없음 + 프록시 소켓 마운트 + 몫 env.
 func TestModelAllocate(t *testing.T) {
-	p := NewNPUModelPlugin("resnet50", "npu0pe0", "/var/lib/prism/npu")
+	p := NewNPUModelPlugin("resnet50", "npu0pe0", "/var/lib/kraken/npu")
 	ids := []string{p.deviceIDs[6], p.deviceIDs[2], p.deviceIDs[0],
 		p.deviceIDs[4], p.deviceIDs[1], p.deviceIDs[3], p.deviceIDs[5]}
 	envs, mounts, err := p.modelAllocateOne(ids) // 7 슬롯
@@ -85,10 +85,10 @@ func TestModelAllocate(t *testing.T) {
 	if envs["KETI_NPU_PROXY_TENANT"] != p.deviceIDs[0] {
 		t.Fatalf("canonical 테넌트는 정렬 최솟값: %v", envs["KETI_NPU_PROXY_TENANT"])
 	}
-	if envs["KETI_NPU_PROXY_DATA_SOCK"] != "/var/lib/prism/npu/data.sock" {
+	if envs["KETI_NPU_PROXY_DATA_SOCK"] != "/var/lib/kraken/npu/data.sock" {
 		t.Fatalf("데이터 소켓 경로: %v", envs)
 	}
-	if len(mounts) != 1 || mounts[0].HostPath != "/var/lib/prism/npu" {
+	if len(mounts) != 1 || mounts[0].HostPath != "/var/lib/kraken/npu" {
 		t.Fatalf("프록시 디렉토리 마운트: %v", mounts)
 	}
 }

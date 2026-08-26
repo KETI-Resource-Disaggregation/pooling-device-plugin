@@ -8,5 +8,5 @@ benchmark
 **/*.pyc
 **/.venv
 **/venv
-device-plugin/prism-device-plugin
+device-plugin/kraken-device-plugin
 *.tar

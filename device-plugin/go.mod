@@ -1,4 +1,4 @@
-module github.com/keti/prism-device-plugin
+module github.com/keti/kraken-device-plugin
 
 go 1.26.0
 

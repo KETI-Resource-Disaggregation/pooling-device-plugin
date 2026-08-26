@@ -1,5 +1,5 @@
-BINARY      = prism-device-plugin
-IMAGE       = ketidevit2/prism-device-plugin
+BINARY      = kraken-device-plugin
+IMAGE       = ketidevit2/kraken-device-plugin
 TAG        ?= latest
 GOFLAGS     = -trimpath -ldflags="-s -w"
 

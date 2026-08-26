@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	npuSocketName   = "prism-npu.sock"
+	npuSocketName   = "kraken-npu.sock"
 	npuResourceName = "keti.io/npu"
 	// maxNPUScan bounds discovery of /dev/npu{i}pe{j} nodes.
 	maxNPUScan = 8

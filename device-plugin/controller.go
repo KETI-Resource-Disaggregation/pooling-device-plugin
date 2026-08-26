@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// ControllerClient wraps HTTP calls to prism_controller.py.
+// ControllerClient wraps HTTP calls to kraken_controller.py.
 type ControllerClient struct {
 	baseURL string
 	client  *http.Client

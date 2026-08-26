@@ -11,7 +11,7 @@ import (
 
 func main() {
 	controllerURL := flag.String("controller-url", "http://localhost:8090",
-		"PRISM 컨트롤러 HTTP URL")
+		"KRAKEN 컨트롤러 HTTP URL")
 	slicesPerGPU := flag.Int("slices-per-gpu", 4,
 		"물리 GPU 당 논리 슬라이스 수 (slice 모드)")
 	resourceName := flag.String("resource-name", "",
@@ -39,7 +39,7 @@ func main() {
 			"제외하고 keti.io/npu-<model> 슬롯으로 광고 (내부 시험 게이트 1B/2A)")
 	npuProxyPE := flag.String("npu-proxy-pe", "npu0pe0",
 		"프록시 전용 PE (직접 할당 풀에서 제외)")
-	npuProxyDir := flag.String("npu-proxy-dir", "/var/lib/prism/npu",
+	npuProxyDir := flag.String("npu-proxy-dir", "/var/lib/kraken/npu",
 		"프록시 소켓 hostPath 디렉토리 (모델 리소스 파드에 마운트)")
 	npuRedistribute := flag.Bool("npu-redistribute", false,
 		"모델 슬롯 테넌트 이탈 시 남은 테넌트 비례 재정규화 (정책 B, 내부 시험 — 기본 A)")
@@ -67,7 +67,7 @@ func main() {
 	}
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
-	log.Printf("[main] PRISM Device Plugin 시작 (mode=%s dry-run=%v)",
+	log.Printf("[main] KRAKEN Device Plugin 시작 (mode=%s dry-run=%v)",
 		map[bool]string{true: "LSU", false: "slice"}[*lsuMode], *dryRun)
 	log.Printf("[main]   resource    = %s", *resourceName)
 	log.Printf("[main]   controller  = %s", *controllerURL)
@@ -93,7 +93,7 @@ func main() {
 		log.Fatalf("[main] GPU 감지 실패: %v", err)
 	}
 	// SM count는 controller /status에서 가져옴.
-	// 현재 prism_controller는 단일 GPU 그룹을 관리하므로
+	// 현재 kraken_controller는 단일 GPU 그룹을 관리하므로
 	// physical_sm_total을 모든 GPU에 균등 배분.
 	smPerGPU := status.PhysicalSM / int32(len(gpus))
 	if smPerGPU == 0 {

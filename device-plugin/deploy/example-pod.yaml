@@ -1,10 +1,10 @@
 apiVersion: v1
 kind: Pod
 metadata:
-  name: prism-workload-a
+  name: kraken-workload-a
   namespace: default
   labels:
-    app: prism-workload
+    app: kraken-workload
     tenant: gpu0-slice0
 spec:
   restartPolicy: Never
@@ -12,7 +12,7 @@ spec:
 
   containers:
     - name: inference
-      image: ketidevit2/prism-gpt2-exp:v5
+      image: ketidevit2/kraken-gpt2-exp:v5
       imagePullPolicy: IfNotPresent
       command: ["python3", "/scripts/workload.py"]
 
@@ -22,25 +22,25 @@ spec:
           keti.re.kr/gpu-slice: "1"
 
       env:
-        # LD_PRELOAD로 gating_lib.so 주입 — PRISM_TENANT/GROUP은 Device Plugin이 주입
+        # LD_PRELOAD로 gating_lib.so 주입 — KRAKEN_TENANT/GROUP은 Device Plugin이 주입
         - name: LD_PRELOAD
-          value: /var/prism/gating_lib.so
+          value: /var/kraken/gating_lib.so
         - name: PYTHONUNBUFFERED
           value: "1"
 
       volumeMounts:
         - name: scripts
           mountPath: /scripts
-        - name: prism-lib
-          mountPath: /var/prism
+        - name: kraken-lib
+          mountPath: /var/kraken
           readOnly: true
-        # /dev/shm/prism_default 마운트는 Device Plugin Allocate()가 자동 주입
+        # /dev/shm/kraken_default 마운트는 Device Plugin Allocate()가 자동 주입
 
   volumes:
     - name: scripts
       configMap:
-        name: prism-workload-script
-    - name: prism-lib
+        name: kraken-workload-script
+    - name: kraken-lib
       hostPath:
         # 노드에 gating_lib.so가 빌드된 경로
         path: /opt/kraken/runtime

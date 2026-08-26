@@ -15,7 +15,7 @@ type GPUInfo struct {
 	// UUID identifies the GPU for CDI device grant (내부 시험 —
 	// "nvidia.com/gpu=<UUID>"). 다중 GPU 에서 =all 과 달리 해당 GPU 만 한정.
 	UUID string
-	// SmCount is populated after querying the PRISM controller.
+	// SmCount is populated after querying the KRAKEN controller.
 	SmCount int32
 	// LSU is the Logical Slice Unit value for this GPU model, resolved from
 	// lsu/catalog.json in LSU mode.  It is the number of logical units this

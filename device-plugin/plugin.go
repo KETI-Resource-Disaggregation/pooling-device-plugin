@@ -28,8 +28,8 @@ const (
 	// shmBasePath is the tmpfs directory that holds POSIX shared memory files.
 	shmBasePath = "/dev/shm"
 
-	// prismGroupID matches the group_id used when prism_controller was started.
-	prismGroupID = "default"
+	// krakenGroupID matches the group_id used when kraken_controller was started.
+	krakenGroupID = "default"
 )
 
 // allocationRecord tracks what was registered in the controller for a device slice
@@ -172,7 +172,7 @@ func (p *DevicePlugin) deviceIDsForGPU(gpu GPUInfo) []string {
 }
 
 // deviceID constructs the canonical device identifier used as both the
-// K8s resource device ID and the PRISM tenant_id (fixed-slice mode).
+// K8s resource device ID and the KRAKEN tenant_id (fixed-slice mode).
 func deviceID(gpuIdx, sliceIdx int) string {
 	return fmt.Sprintf("keti-gpu%d-slice%d", gpuIdx, sliceIdx)
 }
@@ -437,7 +437,7 @@ func (p *DevicePlugin) RequestedUnits(devID string) (int, bool) {
 // For each container request the method:
 //  1. Parses the device ID to determine the physical GPU index.
 //  2. Computes the per-slice virtual SM count and memory quota.
-//  3. Calls the PRISM controller POST /register to create the SHM alloc slot.
+//  3. Calls the KRAKEN controller POST /register to create the SHM alloc slot.
 //  4. Returns env vars and an SHM mount so the container's gating_lib.so can
 //     open the shared state without any additional plumbing.
 func (p *DevicePlugin) Allocate(
@@ -479,7 +479,7 @@ func (p *DevicePlugin) Allocate(
 		// Proportional resource share for the requested units.
 		virtualSM, virtualMemMB, mpsPct := p.sliceSpec(gpu, reqUnits)
 
-		// Register with the PRISM controller.
+		// Register with the KRAKEN controller.
 		// tenant_id is the first device ID — deterministic and unique.
 		tenantIdx, err := p.controller.Register(devID, virtualSM, virtualMemMB, 1.0)
 		if err != nil {
@@ -491,23 +491,23 @@ func (p *DevicePlugin) Allocate(
 
 		p.allocations.Store(devID, allocationRecord{tenantIdx: tenantIdx, units: reqUnits, at: time.Now()})
 
-		// Path of the PRISM shared-memory file on the host.
+		// Path of the KRAKEN shared-memory file on the host.
 		// The container gets it bind-mounted at the same path.
-		shmPath := fmt.Sprintf("%s/prism_%s", shmBasePath, prismGroupID)
+		shmPath := fmt.Sprintf("%s/kraken_%s", shmBasePath, krakenGroupID)
 
 		car := &pluginapi.ContainerAllocateResponse{
 			Envs: map[string]string{
-				// Read by gating_lib.so prism_init() constructor.
-				"PRISM_TENANT": devID,
-				"PRISM_GROUP":  prismGroupID,
+				// Read by gating_lib.so kraken_init() constructor.
+				"KRAKEN_TENANT": devID,
+				"KRAKEN_GROUP":  krakenGroupID,
 				// Read by CUDA MPS daemon to cap SM usage per process.
 				"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": fmt.Sprintf("%d", mpsPct),
 				// Pin the container to the correct physical GPU.
 				"CUDA_VISIBLE_DEVICES": fmt.Sprintf("%d", gpuIdx),
 				// Informational: lets workload code log its allocation.
-				"PRISM_TENANT_IDX":     fmt.Sprintf("%d", tenantIdx),
-				"PRISM_VIRTUAL_SM":     fmt.Sprintf("%d", virtualSM),
-				"PRISM_VIRTUAL_MEM_MB": fmt.Sprintf("%d", virtualMemMB),
+				"KRAKEN_TENANT_IDX":     fmt.Sprintf("%d", tenantIdx),
+				"KRAKEN_VIRTUAL_SM":     fmt.Sprintf("%d", virtualSM),
+				"KRAKEN_VIRTUAL_MEM_MB": fmt.Sprintf("%d", virtualMemMB),
 			},
 			Mounts: []*pluginapi.Mount{
 				{
@@ -570,7 +570,7 @@ func (p *DevicePlugin) Allocate(
 				// /tmp/feed.log = 호스트 <blessSockDir>/<devID>/feed.log
 				// (bless_feeder.go 가 등록하는 log 경로와 일치).
 				car.Envs["BLESS_STATS_LOG"] = "/tmp/feed.log"
-				// [내부 시험] 워크로드 클래스 선언(파드 env PRISM_WORKLOAD_CLASS) →
+				// [내부 시험] 워크로드 클래스 선언(파드 env KRAKEN_WORKLOAD_CLASS) →
 				// /tmp/class = 호스트 <blessSockDir>/<devID>/class. wirer 쌍 판정용.
 				car.Envs["BLESS_CLASS_LOG"] = "/tmp/class"
 			}
@@ -657,10 +657,10 @@ func (p *DevicePlugin) DryRun(sampleReqUnits int) {
 	log.Printf("[dry-run]   → controller POST /register {tenant_id=%s, virtual_sm=%d, virtual_mem_mb=%d, weight=1.0}",
 		reqIDs[0], virtualSM, virtualMemMB)
 	log.Printf("[dry-run]   → 컨테이너 주입 Env:")
-	log.Printf("[dry-run]       PRISM_TENANT=%s  PRISM_GROUP=%s", reqIDs[0], prismGroupID)
+	log.Printf("[dry-run]       KRAKEN_TENANT=%s  KRAKEN_GROUP=%s", reqIDs[0], krakenGroupID)
 	log.Printf("[dry-run]       CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=%d  CUDA_VISIBLE_DEVICES=%d", mpsPct, gpu.Index)
-	log.Printf("[dry-run]       PRISM_VIRTUAL_SM=%d  PRISM_VIRTUAL_MEM_MB=%d", virtualSM, virtualMemMB)
-	log.Printf("[dry-run]   → 컨테이너 Mount: %s/prism_%s (rw)", shmBasePath, prismGroupID)
+	log.Printf("[dry-run]       KRAKEN_VIRTUAL_SM=%d  KRAKEN_VIRTUAL_MEM_MB=%d", virtualSM, virtualMemMB)
+	log.Printf("[dry-run]   → 컨테이너 Mount: %s/kraken_%s (rw)", shmBasePath, krakenGroupID)
 	log.Printf("[dry-run] ===== 검증 종료 (kubelet 등록·controller 변경 없음) =====")
 }
 

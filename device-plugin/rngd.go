@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	rngdSocketName   = "prism-rngd.sock"
+	rngdSocketName   = "kraken-rngd.sock"
 	rngdResourceName = "keti.re.kr/npu-pe"
 )
 

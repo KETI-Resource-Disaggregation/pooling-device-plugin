@@ -1,13 +1,13 @@
 #!/bin/bash
-# PRISM controller 컨테이너 엔트리포인트 (내부 시험)
+# KRAKEN controller 컨테이너 엔트리포인트 (내부 시험)
 #
 # 구 SHM(v1, magic=PRSM) 잔존 시 명시적으로 제거 후 재생성한다 (내부 시험 설계 —
 # 신 코드는 v1 attach 를 거부하므로, 여기서 지우지 않으면 gating_lib/libbless
 # 쪽에서 기동 실패로 드러난다. 조용한 오독 대신 명시 처리).
 set -e
 
-GROUP="${PRISM_GROUP:-default}"
-SHM="/dev/shm/prism_${GROUP}"
+GROUP="${KRAKEN_GROUP:-default}"
+SHM="/dev/shm/kraken_${GROUP}"
 
 if [ -f "$SHM" ]; then
   python3 - "$SHM" <<'EOF'
@@ -26,5 +26,5 @@ fi
 
 # --sm/--mem: 컨테이너에는 nvidia-smi 가 없으므로 DS env 로 명시 주입
 # (232 Pro6000: SM=188, mem=97887MB — 미지정 시 controller 폴백 80/40000 방지)
-exec python3 -u /opt/prism/controller/prism_controller.py \
-  --group "$GROUP" --port 8090 ${PRISM_CONTROLLER_ARGS}
+exec python3 -u /opt/kraken/controller/kraken_controller.py \
+  --group "$GROUP" --port 8090 ${KRAKEN_CONTROLLER_ARGS}

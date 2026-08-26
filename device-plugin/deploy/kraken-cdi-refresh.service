@@ -1,5 +1,5 @@
 [Unit]
-Description=PRISM: regenerate NVIDIA CDI spec to persistent /etc/cdi (내부 시험 — gpu-operator 비의존)
+Description=KRAKEN: regenerate NVIDIA CDI spec to persistent /etc/cdi (내부 시험 — gpu-operator 비의존)
 After=containerd.service
 Wants=containerd.service
 

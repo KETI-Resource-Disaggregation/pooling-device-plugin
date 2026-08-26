@@ -1,20 +1,20 @@
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: prism-device-plugin
+  name: kraken-device-plugin
   namespace: kube-system
   labels:
-    app: prism-device-plugin
+    app: kraken-device-plugin
 spec:
   selector:
     matchLabels:
-      app: prism-device-plugin
+      app: kraken-device-plugin
   updateStrategy:
     type: RollingUpdate
   template:
     metadata:
       labels:
-        app: prism-device-plugin
+        app: kraken-device-plugin
     spec:
       # Device Plugin은 반드시 host network과 kubelet 소켓에 접근해야 한다.
       hostNetwork: true
@@ -27,8 +27,8 @@ spec:
         accelerator: nvidia-gpu
 
       containers:
-        - name: prism-device-plugin
-          image: ketidevit2/prism-device-plugin:latest
+        - name: kraken-device-plugin
+          image: ketidevit2/kraken-device-plugin:latest
           imagePullPolicy: IfNotPresent
           args:
             - --controller-url=http://localhost:8090
@@ -50,7 +50,7 @@ spec:
             - name: checkpoint
               mountPath: /var/lib/kubelet/device-plugins/kubelet_internal_checkpoint
               readOnly: true
-            # PRISM SHM 파일 (prism_controller가 생성).
+            # KRAKEN SHM 파일 (kraken_controller가 생성).
             - name: dev-shm
               mountPath: /dev/shm
 
@@ -70,14 +70,14 @@ spec:
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: prism-device-plugin
+  name: kraken-device-plugin
   namespace: kube-system
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: prism-device-plugin
+  name: kraken-device-plugin
 rules:
   - apiGroups: [""]
     resources: ["pods"]
@@ -90,12 +90,12 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: prism-device-plugin
+  name: kraken-device-plugin
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: prism-device-plugin
+  name: kraken-device-plugin
 subjects:
   - kind: ServiceAccount
-    name: prism-device-plugin
+    name: kraken-device-plugin
     namespace: kube-system

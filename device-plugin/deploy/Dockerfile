@@ -1,3 +1,3 @@
 FROM gcr.io/distroless/static:nonroot
-COPY prism-device-plugin /prism-device-plugin
-ENTRYPOINT ["/prism-device-plugin"]
+COPY kraken-device-plugin /kraken-device-plugin
+ENTRYPOINT ["/kraken-device-plugin"]
