@@ -34,12 +34,12 @@ type checkpointData struct {
 }
 
 type podDeviceEntry struct {
-	PodUID        string              `json:"PodUID"`
-	ContainerName string              `json:"ContainerName"`
-	ResourceName  string              `json:"ResourceName"`
+	PodUID        string `json:"PodUID"`
+	ContainerName string `json:"ContainerName"`
+	ResourceName  string `json:"ResourceName"`
 	// DeviceIDs is keyed by NUMA node index (e.g. "-1" means no affinity).
 	// Each value is the list of device IDs allocated to that NUMA node.
-	DeviceIDs     map[string][]string `json:"DeviceIDs"`
+	DeviceIDs map[string][]string `json:"DeviceIDs"`
 }
 
 // allDeviceIDs flattens the NUMA-keyed map into a single slice.
@@ -59,9 +59,10 @@ type PodWatcher struct {
 	controller   *ControllerClient
 	// isRegistered/forget: plugin 의 allocations 조회 콜백 (내부 시험 —
 	// 등록에 실제 사용된 canonical ID 로만 deregister). nil 이면 폴백 경로.
-	isRegistered func(string) bool
-	forget       func(string)
-	k8sClient    kubernetes.Interface
+	isRegistered  func(string) bool
+	listAllocated func(time.Duration) []string // [내부 시험] 재조정 루프 입력(유예 경과분만)
+	forget        func(string)
+	k8sClient     kubernetes.Interface
 
 	// podToDevices maps podUID → set of deviceIDs allocated to that pod
 	podToDevices   map[string][]string
@@ -70,8 +71,8 @@ type PodWatcher struct {
 	// NPU 모델 슬롯 추적 (내부 시험): checkpoint 의 ResourceName 으로 식별 —
 	// 디바이스 노드가 없어도 슬롯 ID 가 checkpoint 에 남으므로 GPU 와 동일
 	// 메커니즘으로 소멸 감지가 가능하다 (Phase 0-3 확인).
-	npuResource   string       // 예: keti.io/npu-resnet50 ("" = 비활성, 첫 모델)
-	npuCleanup    func(string) // canonical 슬롯 테넌트 정리 콜백 (첫 모델)
+	npuResource string       // 예: keti.io/npu-resnet50 ("" = 비활성, 첫 모델)
+	npuCleanup  func(string) // canonical 슬롯 테넌트 정리 콜백 (첫 모델)
 	// 내부 시험 다중 모델: 리소스명 → 정리 콜백. 슬롯 ID 접두가 PE·모델을 담아
 	// 유일하므로 podToNpuSlots 는 모델 구분 없이 공유해도 충돌하지 않는다.
 	npuCleanups   map[string]func(string)
@@ -95,9 +96,9 @@ func NewPodWatcher(resourceName string, ctrl *ControllerClient, kubeconfig strin
 	}
 
 	return &PodWatcher{
-		resourceName: resourceName,
-		controller:   ctrl,
-		k8sClient:    client,
+		resourceName:  resourceName,
+		controller:    ctrl,
+		k8sClient:     client,
 		podToDevices:  make(map[string][]string),
 		podToNpuSlots: make(map[string][]string),
 		podToNpuRes:   make(map[string]string),
@@ -110,6 +111,7 @@ func NewPodWatcher(resourceName string, ctrl *ControllerClient, kubeconfig strin
 func (w *PodWatcher) Start() {
 	go w.runCheckpointSync()
 	go w.runPodEventWatch()
+	go w.runReconcile() // [내부 시험 Part D] 고아 슬롯 회수
 }
 
 // Stop signals both goroutines to exit.
@@ -121,7 +123,9 @@ func (w *PodWatcher) Stop() {
 // the podUID → deviceIDs mapping.  The checkpoint is the authoritative source
 // for which pod was assigned which physical device slice.
 func (w *PodWatcher) runCheckpointSync() {
-	ticker := time.NewTicker(15 * time.Second)
+	// [내부 시험] 15s → 5s. 체크포인트는 로컬 파일 읽기라 저렴하고,
+	//   맵이 신선할수록 재조정 오판 위험이 준다.
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	// Run once immediately on start.
@@ -258,6 +262,12 @@ func (w *PodWatcher) SetRegistryLookup(isRegistered func(string) bool,
 	w.forget = forget
 }
 
+// SetAllocatedLister wires the plugin's full allocation snapshot into the watcher.
+// [내부 시험 Part D] 재조정 루프의 입력 — 이것이 없으면 루프는 동작하지 않는다(무해).
+func (w *PodWatcher) SetAllocatedLister(list func(time.Duration) []string) {
+	w.listAllocated = list
+}
+
 // SetNPUWatch enables NPU model-slot tracking (내부 시험).
 // cleanup 은 canonical 슬롯 ID 1건만 받는다 (내부 시험 위생 — N-1 노이즈 금지).
 // 내부 시험: 다중 모델 — 모델별로 반복 호출하면 리소스별 정리 콜백이 누적된다
@@ -287,6 +297,19 @@ func (w *PodWatcher) npuResourceTracked(resource string) bool {
 
 // deregisterForPod looks up the device IDs assigned to the pod in the
 // checkpoint and calls the controller to free each slice.
+// podWantsOurResource reports whether the pod actually requested the resource we manage.
+// [내부 시험] NPU·CDI 등 우리 리소스와 무관한 파드까지 경고를 찍으면 노이즈가 된다.
+func (w *PodWatcher) podWantsOurResource(pod *corev1.Pod) bool {
+	for i := range pod.Spec.Containers {
+		for name := range pod.Spec.Containers[i].Resources.Limits {
+			if string(name) == w.resourceName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 	// NPU 모델 슬롯 정리 (내부 시험) — canonical(정렬 최솟값) 1건만.
 	w.podToDevicesMu.Lock()
@@ -313,11 +336,29 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 
 	w.podToDevicesMu.Lock()
 	devices, ok := w.podToDevices[string(pod.UID)]
+	w.podToDevicesMu.Unlock()
 	if !ok {
+		// [내부 시험 Part D] ★구 동작은 여기서 로그 없이 return 했다 → SHM 슬롯 영구 누수.
+		//   15초 체크포인트 재구축이 파드 종료 이벤트보다 먼저 돌면 매핑이 사라진다
+		//   (--force 삭제에서 특히 잦다, 내부 시험 §9). 조용히 넘기지 않고 폴백한다:
+		//   체크포인트를 즉시 다시 읽어 이 파드의 ID 를 찾는다. 그래도 없으면 경고만 남기고
+		//   재조정 루프(runReconcile)가 나중에 회수한다.
+		w.syncCheckpoint()
+		w.podToDevicesMu.Lock()
+		devices, ok = w.podToDevices[string(pod.UID)]
 		w.podToDevicesMu.Unlock()
-		return
+		if !ok {
+			if w.podWantsOurResource(pod) {
+				log.Printf("[watcher] ⚠ 매핑 없음 (pod=%s/%s uid=%s) — 체크포인트 재조회도 실패. "+
+					"재조정 루프에 맡긴다", pod.Namespace, pod.Name, pod.UID)
+			}
+			return
+		}
+		log.Printf("[watcher] 매핑 폴백 성공 (pod=%s/%s, %d개 ID)",
+			pod.Namespace, pod.Name, len(devices))
 	}
 	// Remove from local map so we don't deregister twice.
+	w.podToDevicesMu.Lock()
 	delete(w.podToDevices, string(pod.UID))
 	w.podToDevicesMu.Unlock()
 
@@ -366,6 +407,100 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 }
 
 // LivePodUIDs lists non-terminated pods on this node (내부 시험 — 복원 필터).
+// runReconcile periodically reclaims orphaned controller slots.
+//
+// [내부 시험 Part D] 왜 필요한가 (내부 시험 §9 실측):
+//   SHM 테넌트 슬롯은 MAX_TENANTS=8 로 유한하다. 반납은 파드 종료 이벤트에만 의존하는데,
+//   ① 15초 체크포인트 재구축이 종료 이벤트보다 먼저 돌거나 ② API 서버가 잠깐 끊기면
+//   매핑이 사라져 반납이 누락된다. 그러면 8회 할당만에 **노드의 모든 GPU 파드가
+//   UnexpectedAdmissionError 로 거부**되고, 재기동 전까지 자연 회복하지 않았다.
+//
+// 이 루프는 "플러그인이 할당했다고 믿는 device ID" 를 "실제 live 파드가 쓰는 ID" 와 대조해
+// 어느 쪽에도 속하지 않는 고아를 회수한다. 이벤트를 놓쳤든 API 가 끊겼든 **상태 대조로
+// 수렴**하므로 원인과 무관하게 회복한다.
+//
+// 안전장치:
+//   · live 파드 조회가 실패하면 **아무 것도 하지 않는다**(nil 반환 → 전량 회수 방지).
+//   · 체크포인트에 있는 ID 는 아직 kubelet 이 쥐고 있다는 뜻이므로 회수 대상에서 제외한다.
+//   · 회수는 로그를 남긴다 — 조용한 회수는 조용한 누수만큼 나쁘다.
+// reconcileGrace — 이보다 최근에 할당된 슬롯은 재조정 대상에서 제외한다.
+//
+// [내부 시험] 값 선정 근거(실측):
+//   · 유예 0   → 할당 2초 만에 살아있는 슬롯을 회수했다(axis 시간축·relaxed 축 FAIL). 치명적.
+//   · 유예 60s → 오회수는 없으나 MAX_TENANTS=8 이라 빠른 turnover(5s 주기)에서 8회만에 고갈(3/12 실패).
+//   → reconcileOnce 가 매번 체크포인트를 **즉시 재조회**하므로 긴 유예는 불필요하다.
+//     kubelet 이 Allocate 후 체크포인트에 기록하기까지의 지연만 덮으면 된다.
+const reconcileGrace = 15 * time.Second
+
+func (w *PodWatcher) runReconcile() {
+	// 주기는 짧게 — MAX_TENANTS=8 뿐이라 turnover 가 빠르면 30s 도 길다.
+	// 비용은 파드 list 1회/주기로 미미하다.
+	const period = 10 * time.Second
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-ticker.C:
+			w.reconcileOnce()
+		}
+	}
+}
+
+func (w *PodWatcher) reconcileOnce() {
+	if w.listAllocated == nil || w.isRegistered == nil {
+		return // 배선되지 않음 — 무해하게 건너뛴다
+	}
+	live := w.LivePodUIDs()
+	if live == nil {
+		// 조회 실패 → 판단 보류. 실패를 "파드 없음"으로 오판하면 살아있는 슬롯을 죽인다.
+		return
+	}
+	// [내부 시험] 15초 주기를 기다리지 않고 즉시 최신화 — stale 맵으로 판정하면 오판한다.
+	w.syncCheckpoint()
+	// live 파드가 점유 중인 device ID 집합 (체크포인트 기준)
+	inUse := make(map[string]bool)
+	w.podToDevicesMu.Lock()
+	for uid, ids := range w.podToDevices {
+		if live[uid] {
+			for _, id := range ids {
+				inUse[id] = true
+			}
+		}
+	}
+	w.podToDevicesMu.Unlock()
+
+	var orphans []string
+	// [내부 시험] ★유예: 체크포인트 주기(15s)보다 넉넉히 크게. 갓 할당된 슬롯을 건드리지 않는다.
+	for _, id := range w.listAllocated(reconcileGrace) {
+		if !inUse[id] {
+			orphans = append(orphans, id)
+		}
+	}
+	if len(orphans) == 0 {
+		return
+	}
+	log.Printf("[watcher] 재조정: 고아 슬롯 %d개 발견 — 회수 시도 %v", len(orphans), orphans)
+	for _, id := range orphans {
+		err := w.controller.DeregisterByTenantID(id)
+		switch {
+		case err == nil:
+			if w.forget != nil {
+				w.forget(id)
+			}
+			log.Printf("[watcher] 재조정 회수 완료: %s", id)
+		case stderrors.Is(err, ErrTenantNotFound):
+			// 컨트롤러엔 이미 없다 — 로컬 기록만 정리
+			if w.forget != nil {
+				w.forget(id)
+			}
+		default:
+			log.Printf("[watcher] 재조정 회수 실패: %s: %v (다음 주기 재시도)", id, err)
+		}
+	}
+}
+
 func (w *PodWatcher) LivePodUIDs() map[string]bool {
 	opts := metav1.ListOptions{}
 	if n := os.Getenv("NODE_NAME"); n != "" {

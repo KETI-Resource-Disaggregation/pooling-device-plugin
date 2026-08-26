@@ -211,6 +211,7 @@ func main() {
 	} else {
 		// 내부 시험: 등록에 실제 사용된 ID 로만 deregister (watcher 위생)
 		watcher.SetRegistryLookup(plugin.IsRegisteredDevice, plugin.ForgetDevice)
+		watcher.SetAllocatedLister(plugin.AllocatedOlderThan) // [내부 시험 Part D]
 		// 내부 시험: NPU 모델 슬롯 소멸 자동 정리 + DS 재기동 복원(라이브 파드 필터
 		// — stale checkpoint 엔트리의 고아 재등록 차단)
 		for _, m := range npuModels {

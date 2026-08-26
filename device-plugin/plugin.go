@@ -36,7 +36,8 @@ const (
 // so the pod watcher can call Deregister with the correct tenant_idx.
 type allocationRecord struct {
 	tenantIdx int
-	units     int // 요청 LSU 수 (내부 시험 — 시간축 auto-arm ratio 를 LSU 비례로)
+	units     int       // 요청 LSU 수 (내부 시험 — 시간축 auto-arm ratio 를 LSU 비례로)
+	at        time.Time // [내부 시험] 할당 시각 — 재조정 유예 판정용
 }
 
 // DevicePlugin implements the K8s Device Plugin v1beta1 gRPC interface.
@@ -395,6 +396,26 @@ func (p *DevicePlugin) IsRegisteredDevice(devID string) bool {
 	return ok
 }
 
+// AllocatedOlderThan returns canonical device IDs allocated more than d ago.
+//
+// [내부 시험 Part D] ★유예가 필수다. podToDevices 는 kubelet 체크포인트를 15초 주기로 읽으므로
+// 방금 할당된 파드는 아직 그 맵에 없다. 유예 없이 대조하면 **살아있는 슬롯을 고아로 오판해
+// 회수**한다(실측: 할당 2초 만에 회수돼 axis 시간축·relaxed 축이 FAIL 했다).
+// 유예는 체크포인트 주기(15s)보다 넉넉히 크게 잡는다.
+func (p *DevicePlugin) AllocatedOlderThan(d time.Duration) []string {
+	var out []string
+	cut := time.Now().Add(-d)
+	p.allocations.Range(func(k, v interface{}) bool {
+		s, ok1 := k.(string)
+		r, ok2 := v.(allocationRecord)
+		if ok1 && ok2 && r.at.Before(cut) {
+			out = append(out, s)
+		}
+		return true
+	})
+	return out
+}
+
 // ForgetDevice drops the local allocation record after a successful deregister.
 func (p *DevicePlugin) ForgetDevice(devID string) {
 	p.allocations.Delete(devID)
@@ -468,7 +489,7 @@ func (p *DevicePlugin) Allocate(
 		log.Printf("[plugin] Allocate: device=%s gpu=%d units=%d sm=%d mem=%dMB mps=%d%% slot=%d",
 			devID, gpuIdx, reqUnits, virtualSM, virtualMemMB, mpsPct, tenantIdx)
 
-		p.allocations.Store(devID, allocationRecord{tenantIdx: tenantIdx, units: reqUnits})
+		p.allocations.Store(devID, allocationRecord{tenantIdx: tenantIdx, units: reqUnits, at: time.Now()})
 
 		// Path of the PRISM shared-memory file on the host.
 		// The container gets it bind-mounted at the same path.
