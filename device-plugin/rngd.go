@@ -22,6 +22,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -161,6 +163,12 @@ type RNGDPlugin struct {
 	server *grpc.Server
 	stopCh chan struct{}
 	wg     sync.WaitGroup
+
+	// [내부 시험 4부] 가용 PE 동적 노출
+	resv     *reservations
+	occEvery time.Duration
+	lastOcc  PEOccupancy
+	occMu    sync.Mutex
 }
 
 // NewRNGDPlugin discovers PEs under devRoot (기본 /dev/rngd).
@@ -174,6 +182,11 @@ func NewRNGDPlugin(devRoot string) (*RNGDPlugin, error) {
 		socketPath: filepath.Join(pluginSocketDir, rngdSocketName),
 		devices:    make(map[string]RNGDDevice),
 		stopCh:     make(chan struct{}),
+		// 예약 TTL — 파드 배치부터 컨테이너가 PE 를 열기까지의 공백을 덮는다.
+		//   실측 로드 시간 6.9~8.4초(내부 시험 2-A/2-B/3-A)의 약 4배를 둔다.
+		//   짧으면 공백이 뚫리고, 길면 기동 실패한 파드의 예약이 오래 남는다.
+		resv:     newReservations(30 * time.Second),
+		occEvery: rngdOccInterval(),
 	}
 	for _, d := range pes {
 		// companion 완비 검증을 기동 시점에 수행 — 결손 상태로 광고하지 않는다.
@@ -276,8 +289,12 @@ func (p *RNGDPlugin) ListAndWatch(
 	if err := stream.Send(resp); err != nil {
 		return err
 	}
-	ticker := time.NewTicker(30 * time.Second)
+	// [내부 시험 4부] 점유를 주기적으로 스캔해 가용 PE 만 Healthy 로 광고한다.
+	//   갱신 주기는 환경 변수로 노출한다(기본 5초 — §4 반영 지연 측정 근거).
+	ticker := time.NewTicker(p.occEvery)
 	defer ticker.Stop()
+	prev := ""
+	nscan := 0
 	for {
 		select {
 		case <-p.stopCh:
@@ -285,20 +302,90 @@ func (p *RNGDPlugin) ListAndWatch(
 		case <-stream.Context().Done():
 			return nil
 		case <-ticker.C:
-			changed := false
+			// ★스캔은 반드시 시한 안에 끝나야 한다. 그래도 못 돌아오는 경우를 대비해
+			//   결과를 채널로 받고, 늦으면 이번 주기를 건너뛴다(루프는 계속 돈다).
+			ch := make(chan PEOccupancy, 1)
+			go func() { ch <- scanSMIPS(4 * time.Second) }()
+			var occ PEOccupancy
+			select {
+			case occ = <-ch:
+			case <-time.After(6 * time.Second):
+				rngdWarn("smi_stall", "furiosa-smi ps 가 6초 안에 돌아오지 않는다 — "+
+					"이번 주기를 건너뛴다. 노출 값이 실제 점유보다 클 수 있다")
+				continue
+			}
+			p.occMu.Lock()
+			p.lastOcc = occ
+			p.occMu.Unlock()
+			nscan++
+			if nscan <= 3 || nscan%60 == 0 {
+				log.Printf("[rngd] 점유 스캔 #%d: %dms 점유PE=%d err=%v",
+					nscan, occ.TookMS, len(occ.Busy), occ.Err)
+			}
+			if occ.Err != nil {
+				// [내부 시험 T-5] 관측 실패를 조용히 '유휴' 로 넘기지 않는다.
+				rngdWarn("smi_ps", fmt.Sprintf(
+					"%v — 이 주기는 외부 점유를 반영하지 못한다. 우리 예약 기록만 적용된다",
+					occ.Err))
+			}
+			health := p.healthOf(occ, p.resv.active())
+			r := &pluginapi.ListAndWatchResponse{}
+			var sig []string
 			for id, d := range p.devices {
+				st := pluginapi.Healthy
 				if _, err := os.Stat(d.DevPath); err != nil {
-					log.Printf("[rngd] 디바이스 소실: %s", id)
-					changed = true
+					st = pluginapi.Unhealthy // 디바이스 소실
+				} else if health[id] != "" {
+					st = pluginapi.Unhealthy // 점유 중
+				}
+				r.Devices = append(r.Devices, &pluginapi.Device{ID: id, Health: st})
+				sig = append(sig, id+"="+st)
+			}
+			sort.Slice(r.Devices, func(i, j int) bool {
+				return r.Devices[i].ID < r.Devices[j].ID
+			})
+			sort.Strings(sig)
+			cur := strings.Join(sig, ",")
+			if cur == prev {
+				continue // 변화 없으면 보내지 않는다
+			}
+			prev = cur
+			n := 0
+			for _, d := range r.Devices {
+				if d.Health == pluginapi.Healthy {
+					n++
 				}
 			}
-			if changed {
-				if err := stream.Send(resp); err != nil {
-					return err
-				}
+			log.Printf("[rngd] 가용 PE 갱신: %d/%d (점유: %v)", n, len(r.Devices),
+				rngdBusySummary(health))
+			if err := stream.Send(r); err != nil {
+				return err
 			}
 		}
 	}
+}
+
+// rngdOccInterval 은 점유 스캔 주기다. 기본 5초.
+func rngdOccInterval() time.Duration {
+	if v := os.Getenv("KRAKEN_RNGD_OCC_INTERVAL_MS"); v != "" {
+		if ms, err := strconv.Atoi(v); err == nil && ms >= 500 {
+			return time.Duration(ms) * time.Millisecond
+		}
+		rngdWarn("occ_interval", fmt.Sprintf(
+			"KRAKEN_RNGD_OCC_INTERVAL_MS=%q 를 해석할 수 없다(500 이상 정수 ms) → 기본 5000ms 사용", v))
+	}
+	return 5 * time.Second
+}
+
+func rngdBusySummary(health map[string]string) []string {
+	var out []string
+	for id, why := range health {
+		if why != "" {
+			out = append(out, id+"←"+why)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // rngdPreferredBlock picks the lowest fully-available aligned block of size k.
@@ -406,8 +493,10 @@ func (p *RNGDPlugin) Allocate(
 				Permissions:   "rw",
 			})
 		}
-		log.Printf("[rngd] Allocate: ids=%v → devices=%d개 env=%s",
-			creq.DevicesIds, len(paths), envs["KETI_NPU_DEVICES"])
+		// [내부 시험 4부] 예약 기록 — 컨테이너가 PE 를 열기 전 공백을 메꾼다.
+		p.resv.add(creq.DevicesIds)
+		log.Printf("[rngd] Allocate: ids=%v → devices=%d개 env=%s (예약 %s)",
+			creq.DevicesIds, len(paths), envs["KETI_NPU_DEVICES"], p.resv.ttl)
 		resp.ContainerResponses = append(resp.ContainerResponses, car)
 	}
 	return resp, nil

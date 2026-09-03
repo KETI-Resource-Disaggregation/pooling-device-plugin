@@ -48,11 +48,16 @@ spec:
           effect: NoSchedule
       nodeSelector:
         kubernetes.io/hostname: gpu-node-01
+      # [내부 시험 4부] furiosa-smi ps 는 **호스트 PID 네임스페이스가 있어야** 점유를 본다.
+      #   실측: hostPID 없이 컨테이너에서 실행하면 호스트가 4PE 를 점유 중인데도
+      #   빈 표를 돌려준다(오탐 아님 — 드라이버가 보이는 프로세스만 보고한다).
+      #   이것 없이는 4부의 외부 점유 반영이 성립하지 않는다.
+      hostPID: true
 
       containers:
         # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
         - name: plugin
-          image: kraken-device-plugin:exp103
+          image: kraken-device-plugin:exp127
           imagePullPolicy: IfNotPresent
           args:
             - --lsu
@@ -85,13 +90,22 @@ spec:
             - name: libnvidia-ml
               mountPath: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
               readOnly: true
+            # [내부 시험 4부] 가용 PE 동적 노출 — 점유 확인은 furiosa-smi ps 로만 한다.
+            #   nvidia-smi 와 같은 방식(호스트 바이너리 + 전용 .so 주입).
+            #   ★없으면 플러그인이 조용히 '유휴' 로 넘어가지 않고 경고한다(T-5).
+            - name: furiosa-smi
+              mountPath: /usr/bin/furiosa-smi
+              readOnly: true
+            - name: libfuriosa-smi
+              mountPath: /usr/lib/x86_64-linux-gnu/libfuriosa_smi.so
+              readOnly: true
             - name: lsu-catalog
               mountPath: /etc/kraken
               readOnly: true
 
         # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
         - name: controller
-          image: kraken-device-plugin:exp103
+          image: kraken-device-plugin:exp127
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-controller.sh"]
           env:
@@ -106,6 +120,12 @@ spec:
               mountPath: /dev/shm
             - name: kraken-state
               mountPath: /var/lib/kraken
+            # [내부 시험 T-1] controller 도 catalog 를 읽어야 /capacity 가 factor 를 반영한다.
+            #   미마운트 시 _capacity_response() 가 178/1.0 으로 조용히 폴백했다(내부 시험 N-2).
+            #   ★plugin 과 **같은 ConfigMap(kraken-lsu-catalog)·같은 경로(/etc/kraken)** 를 본다.
+            - name: lsu-catalog
+              mountPath: /etc/kraken
+              readOnly: true
 
       volumes:
         - name: device-plugin
@@ -129,6 +149,14 @@ spec:
         - name: libnvidia-ml
           hostPath:
             path: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
+            type: File
+        - name: furiosa-smi
+          hostPath:
+            path: /usr/bin/furiosa-smi
+            type: File
+        - name: libfuriosa-smi
+          hostPath:
+            path: /usr/lib/x86_64-linux-gnu/libfuriosa_smi.so
             type: File
         - name: lsu-catalog
           configMap:
@@ -175,6 +203,13 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
+  # [내부 시험 1-B] libbless 는 통계를 feed.log 와 stderr 두 곳에 낸다. stderr 에만
+  #   있는 값(mem/ctx/queue/syscall/sm)은 컨테이너 안이라 지금까지 못 읽었다(내부 시험).
+  #   컨테이너 런타임이 stderr 을 잡으므로 **K8s 로그 API로 읽으면 libbless 를
+  #   고치지 않고 확보된다.** get 만 준다 — 로그는 읽기 전용이고 list/watch 는 불요.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "patch"]

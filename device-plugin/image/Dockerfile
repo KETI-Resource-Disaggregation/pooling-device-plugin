@@ -13,14 +13,17 @@
 
 # Stage 1: Go 바이너리 빌드 (host go=1.18 <  go.mod 1.26.0 → 컨테이너 빌더 필수)
 FROM golang:1.26 AS build
+ARG BUILD_STAMP=unstamped
 WORKDIR /src
 COPY device-plugin/go.mod device-plugin/go.sum ./
 RUN go mod download
 COPY device-plugin/ ./
-RUN CGO_ENABLED=0 GOFLAGS=-trimpath go build -o /kraken-device-plugin .
+RUN CGO_ENABLED=0 GOFLAGS=-trimpath \
+    go build -ldflags "-X main.buildStamp=${BUILD_STAMP}" -o /kraken-device-plugin .
 
 # Stage 2: 런타임 (exp77과 동일 레이아웃)
 FROM ubuntu:22.04
+ARG BUILD_STAMP=unstamped
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-pip curl netcat-openbsd \
  && rm -rf /var/lib/apt/lists/*
@@ -30,12 +33,25 @@ RUN pip3 install --no-cache-dir "furiosa-sdk==0.10.2" "numpy<2"
 COPY --from=build /kraken-device-plugin      /opt/kraken/kraken-device-plugin
 COPY device-plugin/image/lib/               /opt/kraken/lib/
 COPY controller/                            /opt/kraken/controller/
+# [내부 시험 1-A] 작업 특성 분석 계층. 내부 시험 에서 **이 디렉터리가 이미지에 없어서**
+#   Deep Scanner 6항목의 라이브 호출자가 0개였다.
+#   ★전량 반입한다(604 KB, 이미지 670 MB 대비 0.09%) — 선별의 이득이 없고,
+#     선별하면 "어느 모듈이 왜 빠졌는지"를 따로 추적해야 한다.
+#   제외는 .dockerignore 가 담당: __pycache__/*.pyc(공통) + kernel_tracer.so.oldenv
+#   (230 환경 빌드본 — 232 에서 무용하고 정본과 혼동된다).
+COPY profiler/                              /opt/kraken/profiler/
 COPY shm/                                   /opt/kraken/shm/
 COPY runtime/npu_proxy/                     /opt/kraken/npu_proxy/
 COPY lsu/catalog.json                       /opt/kraken/catalog.json
 COPY device-plugin/image/entrypoint-plugin.sh device-plugin/image/entrypoint-controller.sh /opt/kraken/
 RUN chmod +x /opt/kraken/kraken-device-plugin /opt/kraken/entrypoint-*.sh
+# [내부 시험 2부] 컨트롤러(파이썬)도 같은 문제를 갖는다 — 바이너리가 아니라 파일이라
+#   ldflags 를 못 쓴다. 이미지에 스탬프 파일을 굽고 엔트리포인트가 찍는다.
+RUN echo "${BUILD_STAMP}" > /opt/kraken/BUILD_STAMP
 
-ENV PYTHONPATH=/opt/kraken/shm
+# [내부 시험 1-A] profiler 하위 모듈은 형제 패키지를 top-level 로 import 한다
+#   (detector.py:23 `from kernel_class.patterns import ...`). tests/ 가 쓰는
+#   sys.path 패턴과 같게 profiler 루트를 경로에 올린다.
+ENV PYTHONPATH=/opt/kraken/shm:/opt/kraken/profiler
 WORKDIR /opt/kraken
 ENTRYPOINT ["/opt/kraken/entrypoint-plugin.sh"]

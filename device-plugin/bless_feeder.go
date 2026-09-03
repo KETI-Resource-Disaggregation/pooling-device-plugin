@@ -12,6 +12,7 @@ package main
 
 import (
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,26 @@ import (
 )
 
 // blessFeederWirer reconciles bless control sockets → feeder registration.
+// [내부 시험 T-2 / 내부 시험 R-1] class 미도착 허용 틱 수.
+//   ★내부 시험 에서 watcher 가 파드 env 로부터 class 를 **선기록**하므로 정상 경로에서는
+//     이 유예가 발동하지 않는다. 다만 **제거하지 않고 폴백으로 남긴다** — 이유:
+//       ① watcher 가 checkpoint 매핑을 아직 못 본 순간(파드 Added 직후)에는 선기록이
+//          미뤄지고, 그때는 libbless init 을 기다려야 한다
+//       ② env 를 선언하지 않은 파드는 선기록 대상이 아니다(미선언=strict 유지)
+//       ③ watcher 가 죽거나 RBAC 이 없는 환경에서도 동작해야 한다
+//     즉 선기록은 **빠른 경로**이고 이 유예는 **느린 경로**다. 둘 다 필요하다.
+//
+//   ★값 15→5 (내부 시험 R-1 실측 근거). 15틱=30초는 축 관측 창(첫 파드 기준 22초)보다
+//     길어서, class 를 끝내 못 받는 테넌트가 하나라도 섞이면 relaxed 판정이 창 안에
+//     내려지지 못했다 — 이것이 짝짓기 간헐 실패의 실제 기전이다(내부 시험 의 "init 지연"
+//     가설은 부분 원인일 뿐이었다). 선기록이 붙은 지금 class 는 Allocate 후 ≤5초에
+//     도착하므로(체크포인트 동기 주기 5초) 5틱=10초면 충분하고, 관측 창 안에서
+//     유예가 만료돼 경고와 함께 판정이 진행된다.
+//   libbless init 이 CUDA 컨텍스트 생성 직후 class 를 쓰므로, 모델 로드가 긴
+//   워크로드(bert/llm)까지 감안해 15틱으로 둔다 — 현재 주기 2s 기준 ≈30s.
+//   ★폴링 주기를 줄이는 방식은 택하지 않았다 — 부하만 늘고 경합 자체는 남는다.
+const classGraceTicks = 5
+
 type blessFeederWirer struct {
 	sockDir string
 	ctrl    *ControllerClient
@@ -33,6 +54,19 @@ type blessFeederWirer struct {
 	wg         sync.WaitGroup
 	registered map[string]int  // devID → 등록에 쓴 ratio(=units)
 	armed      map[string]bool // devID → 현재 arm 상태(쌍 판정 결과)
+	// [내부 시험 T-2] devID → class 미도착 연속 틱 수. classGraceTicks 초과 시 경고 후 진행.
+	classWait map[string]int
+	// [내부 시험 R-1] 유예를 이미 소진한 devID. 한 번 포기했으면 다시 붙들지 않는다 —
+	//   class 를 아예 선언하지 않는 파드(시간 축 등)가 12초 보류 → 경고 → 재보류를
+	//   무한 반복해 relaxed 판정이 대부분의 틱에서 내려지지 않았다(실측 로그).
+	classGaveUp map[string]bool
+	// [내부 시험] devID → 등록에 쓴 소켓 경로. 경로가 바뀌면 재등록한다.
+	//   ★근본 원인(실측): devID 는 재사용되고 종료된 파드의 bless-*.sock 파일이 디렉터리에
+	//     남는다. Allocate 직후(새 파드의 libbless 가 아직 소켓을 만들기 전) 스캔이 돌면
+	//     **죽은 소켓으로 등록**된다. 이후 units 가 그대로라 재등록이 일어나지 않아
+	//     time_stats 명령이 영원히 허공으로 가고 charged 가 0 에 머문다
+	//     → occupancy 한쪽이 0 → 시간 축 "비=0" (내부 시험 미규명 현상의 정체).
+	registeredSock map[string]string
 }
 
 // relaxedDecision computes per-tenant arm state by the pair-wise rule
@@ -69,6 +103,9 @@ func newBlessFeederWirer(sockDir string, ctrl *ControllerClient,
 		stopCh:     make(chan struct{}),
 		registered: make(map[string]int),
 		armed:      make(map[string]bool),
+		classWait:  make(map[string]int),
+		classGaveUp: make(map[string]bool),
+		registeredSock: make(map[string]string),
 	}
 }
 
@@ -138,7 +175,25 @@ func (w *blessFeederWirer) ratioOf(units int) float64 {
 	return float64(units)
 }
 
-// findBlessSock returns the newest live bless-*.sock in dir, or "".
+// sockAlive reports whether a unix datagram socket file has a live listener.
+//
+//   ★필요한 이유(내부 시험 실측): devID 는 재사용되고 종료된 파드의 bless-<pid>.sock
+//     파일이 디렉터리에 남는다. mtime 만 보면 **죽은 소켓에 등록**되고, 그 뒤 보낸
+//     arm/credit 명령이 허공으로 간다. 파드는 mode=0 time_credit=-1 로 남아
+//     charged 가 영구 0 이 되는데 feeder status 는 armed=true 로 보인다(거짓 양성).
+//     파일명이 우연히 같으면 경로 비교로도 못 잡는다 → 생사를 직접 확인한다.
+//   보내는 문자열은 libbless 가 모르는 명령이라 무시된다(핸들러 체인에 else 없음).
+func sockAlive(path string) bool {
+	c, err := net.Dial("unixgram", path)
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	_, err = c.Write([]byte("ping"))
+	return err == nil // 리스너 없으면 ECONNREFUSED
+}
+
+// findBlessSock returns the newest **live** bless-*.sock in dir, or "".
 func findBlessSock(dir string) string {
 	matches, _ := filepath.Glob(filepath.Join(dir, "bless-*.sock"))
 	var best string
@@ -147,6 +202,9 @@ func findBlessSock(dir string) string {
 		fi, err := os.Stat(p)
 		if err != nil || fi.Mode()&os.ModeSocket == 0 {
 			continue
+		}
+		if !sockAlive(p) {
+			continue // [내부 시험] 죽은 잔재 소켓 배제
 		}
 		if mt := fi.ModTime().UnixNano(); mt >= bestT { // 최신 소켓(재기동 대비)
 			bestT = mt
@@ -167,26 +225,94 @@ func (w *blessFeederWirer) reconcile() {
 		prev, known := w.registered[devID]
 		logPath := filepath.Join(w.sockDir, devID, "feed.log")
 		ratio := w.ratioOf(s.units)
+		// [내부 시험] 소켓 경로가 바뀌었으면 units 가 같아도 재등록한다.
+		if known && w.registeredSock[devID] != s.sock {
+			if err := w.ctrl.FeederRegister(devID, s.sock, logPath, ratio, "gpu"); err != nil {
+				log.Printf("[bless-feeder] 소켓 갱신 재등록 실패 %s: %v (재시도)", devID, err)
+				continue
+			}
+			log.Printf("[bless-feeder] 소켓 갱신: %s %s → %s (죽은 소켓 선점 해소)",
+				devID, filepath.Base(w.registeredSock[devID]), filepath.Base(s.sock))
+			w.registeredSock[devID] = s.sock
+			// ★재등록만으로는 부족하다. 죽은 소켓에 보냈던 arm/release 는 파드에
+			//   도달하지 않았으므로 libbless 는 여전히 mode=0 time_credit=-1 이다
+			//   (실측: status 는 armed=true 인데 target_share=None, charged 가 영구 0).
+			//   상태 캐시를 지워 다음 판정이 arm/release 를 **다시 보내게** 한다.
+			delete(w.armed, devID)
+		}
 		if !known {
 			if err := w.ctrl.FeederRegister(devID, s.sock, logPath, ratio, "gpu"); err != nil {
 				log.Printf("[bless-feeder] register 실패 %s: %v (재시도)", devID, err)
 				continue
 			}
-			log.Printf("[bless-feeder] 자동 등록: %s ratio=%d class=%q", devID, s.units, s.class)
+			w.registeredSock[devID] = s.sock
+			log.Printf("[bless-feeder] 자동 등록: %s ratio=%d class=%q sock=%s",
+				devID, s.units, s.class, filepath.Base(s.sock))
 		} else if prev != s.units {
 			if err := w.ctrl.FeederRegister(devID, s.sock, logPath, ratio, "gpu"); err != nil {
 				log.Printf("[bless-feeder] ratio 갱신 실패 %s: %v", devID, err)
 				continue
 			}
+			w.registeredSock[devID] = s.sock
 			log.Printf("[bless-feeder] ratio 갱신: %s %d→%d", devID, prev, s.units)
 		}
 		w.registered[devID] = s.units
 	}
 	// 2) ★쌍 판정 (내부 시험): 현재 공존 조합으로 arm/release 재계산. 조합이 바뀌면
 	//    (테넌트 추가·제거) 매 스캔 재평가된다.
+	//
+	// [내부 시험 T-2] class 미도착 시 판정 보류.
+	//   class 파일은 libbless init 이 쓰고 여기서는 폴링으로 읽으므로, 파드가 갓 뜬
+	//   시점에는 비어 있을 수 있다. 그 상태로 판정하면 이종 쌍이 성립하지 않아
+	//   victim 이 arm 으로 남는다(내부 시험 3-A: 6축 연속 실행에서 간헐 FAIL).
+	//   → 빈 class 가 하나라도 있으면 이번 라운드 판정을 건너뛰고 다음 폴링을 기다린다.
+	//   대기 상한 = 폴링 주기 × classGraceTicks. libbless init 은 CUDA 컨텍스트 생성
+	//   직후 쓰므로 모델 로드가 긴 워크로드까지 감안해 5틱(≈30s)으로 잡는다.
 	classes := make(map[string]string, len(live))
+	pendingClass := 0
 	for devID, s := range live {
 		classes[devID] = s.class
+		if s.class == "" {
+			if !w.classGaveUp[devID] { // 유예를 이미 소진했으면 다시 붙들지 않는다
+				pendingClass++
+				w.classWait[devID]++
+			}
+		} else {
+			delete(w.classWait, devID)
+		}
+	}
+	if pendingClass > 0 {
+		// 상한을 넘긴 것이 있으면 더 기다리지 않고 진행하되 경고를 남긴다(T-5 규칙).
+		overdue := false
+		for devID, n := range w.classWait {
+			if n > classGraceTicks {
+				overdue = true
+				log.Printf("[bless-feeder][경고] class 미도착 %s (%d틱=%.0fs 초과) — "+
+					"빈 class 로 쌍 판정을 진행한다. 이종 쌍이면 victim 이 해제되지 않을 수 있다.",
+					devID, n, float64(n)*w.interval.Seconds())
+				delete(w.classWait, devID)
+				w.classGaveUp[devID] = true
+			}
+		}
+		if !overdue {
+			// ★보류하는 것은 **relaxed 해제 판정**뿐이다. 신규 테넌트를 arm 하지 않고
+			//   보류하면 게이트가 아예 걸리지 않아 시간 축이 죽는다(1차 수정의 회귀).
+			//   안전 기본값은 strict(arm) — relaxed 는 이종 쌍 근거가 있을 때만 내린다.
+			for devID := range live {
+				if _, decided := w.armed[devID]; decided {
+					continue
+				}
+				if err := w.ctrl.FeederArm(devID); err != nil {
+					log.Printf("[bless-feeder] 기본 arm 실패 %s: %v", devID, err)
+					continue
+				}
+				w.armed[devID] = true
+				log.Printf("[bless-feeder] 기본 arm(class 대기중): %s", devID)
+			}
+			log.Printf("[bless-feeder] class 미도착 %d건 — relaxed 판정만 보류(다음 폴링 대기)", pendingClass)
+			w.reconcileVanished(live)
+			return
+		}
 	}
 	want := relaxedDecision(classes)
 	for devID, arm := range want {
@@ -208,6 +334,12 @@ func (w *blessFeederWirer) reconcile() {
 			map[bool]string{true: "arm(gate)", false: "release(victim)"}[arm], classes[devID])
 	}
 	// 3) 사라진 소켓 해제 (파드 종료 = stale 방지)
+	w.reconcileVanished(live)
+}
+
+// reconcileVanished deregisters sockets that disappeared. [내부 시험 T-2] 쌍 판정을
+// 보류하는 경로에서도 stale 정리는 계속되어야 하므로 분리했다.
+func (w *blessFeederWirer) reconcileVanished(live map[string]scanned) {
 	for devID := range w.registered {
 		if _, ok := live[devID]; !ok {
 			if err := w.ctrl.FeederDeregister(devID); err != nil {
@@ -215,6 +347,9 @@ func (w *blessFeederWirer) reconcile() {
 			}
 			delete(w.registered, devID)
 			delete(w.armed, devID)
+			delete(w.classWait, devID)
+			delete(w.classGaveUp, devID) // devID 재사용 대비 초기화
+			delete(w.registeredSock, devID)
 			log.Printf("[bless-feeder] 자동 해제(소켓 소멸): %s", devID)
 		}
 	}

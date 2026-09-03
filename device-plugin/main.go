@@ -9,6 +9,10 @@ import (
 	"syscall"
 )
 
+// buildStamp 는 빌드 시 -ldflags 로 주입한다(tools/build_stamp.sh).
+//   기본값이 그대로 뜨면 스탬프 없이 빌드된 것 — deploy_verify 가 실패시킨다.
+var buildStamp = "unstamped"
+
 func main() {
 	controllerURL := flag.String("controller-url", "http://localhost:8090",
 		"KRAKEN 컨트롤러 HTTP URL")
@@ -67,6 +71,9 @@ func main() {
 	}
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+	// [내부 시험 2부] 배포 검증 — 도는 바이너리가 의도한 소스인지 대조할 근거.
+	//   태그만으로는 "같은 태그·다른 내용"(내부 시험)을 못 잡는다.
+	log.Printf("[main] build=%s", buildStamp)
 	log.Printf("[main] KRAKEN Device Plugin 시작 (mode=%s dry-run=%v)",
 		map[bool]string{true: "LSU", false: "slice"}[*lsuMode], *dryRun)
 	log.Printf("[main]   resource    = %s", *resourceName)
@@ -212,6 +219,8 @@ func main() {
 		// 내부 시험: 등록에 실제 사용된 ID 로만 deregister (watcher 위생)
 		watcher.SetRegistryLookup(plugin.IsRegisteredDevice, plugin.ForgetDevice)
 		watcher.SetAllocatedLister(plugin.AllocatedOlderThan) // [내부 시험 Part D]
+		// [내부 시험 R-1] class 선기록 — libbless init 을 기다리지 않고 파드 env 에서 즉시 쓴다.
+		watcher.SetBlessSockDir(*blessSockDir)
 		// 내부 시험: NPU 모델 슬롯 소멸 자동 정리 + DS 재기동 복원(라이브 파드 필터
 		// — stale checkpoint 엔트리의 고아 재등록 차단)
 		for _, m := range npuModels {

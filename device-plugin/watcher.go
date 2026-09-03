@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,6 +66,23 @@ type PodWatcher struct {
 	forget        func(string)
 	k8sClient     kubernetes.Interface
 
+	// [내부 시험 R-1] class 선기록용 — plugin 의 bless 소켓 디렉터리.
+	//   비어 있으면 선기록을 하지 않는다(기존 동작).
+	blessSockDir string
+	classPending map[string]string // podUID → class (매핑 대기 중, 5초 틱에서 재시도)
+	// [내부 시험 4-B] podUID → "<ns>/<name>/<container>". class 와 같은 이유로
+	//   대기열이 필요하다 — Allocate 직후에는 kubelet 체크포인트에 devID 매핑이
+	//   아직 없어서 곧바로 못 쓴다(실측: podref 0개). 5초 틱에서 재시도한다.
+	podrefPending map[string]string
+	// [내부 시험 3부] devID → 그 class 파일을 마지막으로 쓴 podUID(세대 식별자).
+	//   ★삭제가 devID 기준이라 세대 구분이 없었다: 파드 종료 이벤트는 지연되므로,
+	//     같은 devID 를 이미 받은 **새 파드의 선기록을 뒤늦게 지운다**
+	//     (내부 시험 실측 11건 — 선기록 44초 뒤 "class 미도착" 경고).
+	//   소유자가 일치할 때만 지운다. 파드 UID 는 K8s 가 보장하는 고유값이라
+	//   별도 세대 카운터가 필요 없다.
+	classOwner map[string]string
+	classMu      sync.Mutex
+
 	// podToDevices maps podUID → set of deviceIDs allocated to that pod
 	podToDevices   map[string][]string
 	podToDevicesMu sync.Mutex
@@ -100,6 +119,9 @@ func NewPodWatcher(resourceName string, ctrl *ControllerClient, kubeconfig strin
 		controller:    ctrl,
 		k8sClient:     client,
 		podToDevices:  make(map[string][]string),
+		classPending:  make(map[string]string),
+		podrefPending: make(map[string]string),
+		classOwner:    make(map[string]string),
 		podToNpuSlots: make(map[string][]string),
 		podToNpuRes:   make(map[string]string),
 		npuCleanups:   make(map[string]func(string)),
@@ -137,6 +159,7 @@ func (w *PodWatcher) runCheckpointSync() {
 			return
 		case <-ticker.C:
 			w.syncCheckpoint()
+			w.retryPendingClasses() // [내부 시험 R-1]
 		}
 	}
 }
@@ -221,11 +244,20 @@ func (w *PodWatcher) watchOnce() error {
 			if !ok {
 				return fmt.Errorf("watch channel 닫힘")
 			}
-			if event.Type != watch.Modified && event.Type != watch.Deleted {
-				continue
-			}
 			pod, ok := event.Object.(*corev1.Pod)
 			if !ok {
+				continue
+			}
+			// [내부 시험 R-1] ★class 선기록 — libbless init 을 기다리지 않는다.
+			//   근본 원인(내부 시험): libbless init 이 첫 CUDA 호출 시점에 일어나므로
+			//   소켓도 class 도 그때 생긴다. 콜드 스타트에서 20초 가까이 걸려
+			//   짝짓기 관측 창(~22초)을 넘겼다. plugin 은 파드 env 를 즉시 볼 수 있으므로
+			//   여기서 미리 써두면 경합 자체가 사라진다.
+			if event.Type == watch.Added || event.Type == watch.Modified {
+				w.writeClassForPod(pod)
+				w.writePodRefForPod(pod)   // [내부 시험 4-B]
+			}
+			if event.Type != watch.Modified && event.Type != watch.Deleted {
 				continue
 			}
 			if isPodTerminated(pod) {
@@ -233,6 +265,197 @@ func (w *PodWatcher) watchOnce() error {
 			}
 		}
 	}
+}
+
+// retryPendingClasses re-attempts pre-writes whose device mapping was not yet
+// in the kubelet checkpoint. Called from the 5s checkpoint sync tick. [내부 시험 R-1]
+func (w *PodWatcher) retryPendingClasses() {
+	if w.blessSockDir == "" {
+		return
+	}
+	w.classMu.Lock()
+	pend := make(map[string]string, len(w.classPending))
+	for k, v := range w.classPending {
+		pend[k] = v
+	}
+	w.classMu.Unlock()
+	for uid, cls := range pend {
+		w.podToDevicesMu.Lock()
+		devs := append([]string(nil), w.podToDevices[uid]...)
+		w.podToDevicesMu.Unlock()
+		if len(devs) == 0 {
+			continue
+		}
+		for _, devID := range devs {
+			w.writeClassFile(devID, cls, uid)
+			w.classMu.Lock()
+			w.classOwner[devID] = uid
+			w.classMu.Unlock()
+		}
+		w.classMu.Lock()
+		delete(w.classPending, uid)
+		w.classMu.Unlock()
+	}
+	// [내부 시험 4-B] podref 도 같은 틱에서 재시도한다
+	w.classMu.Lock()
+	pref := make(map[string]string, len(w.podrefPending))
+	for k, v := range w.podrefPending {
+		pref[k] = v
+	}
+	w.classMu.Unlock()
+	for uid, ref := range pref {
+		w.podToDevicesMu.Lock()
+		devs := append([]string(nil), w.podToDevices[uid]...)
+		w.podToDevicesMu.Unlock()
+		if len(devs) == 0 {
+			continue
+		}
+		for _, devID := range devs {
+			w.writePodRefFile(devID, ref)
+		}
+		w.classMu.Lock()
+		delete(w.podrefPending, uid)
+		w.classMu.Unlock()
+	}
+}
+
+// SetBlessSockDir wires the plugin's socket dir so the watcher can pre-write
+// the workload class file. [내부 시험 R-1]
+func (w *PodWatcher) SetBlessSockDir(dir string) { w.blessSockDir = dir }
+
+// writeClassForPod pre-writes <sockDir>/<devID>/class from the pod's
+// KRAKEN_WORKLOAD_CLASS env. [내부 시험 R-1]
+//
+//   ★libbless 도 init 시 같은 파일을 쓴다. 두 값은 **같은 env 에서 오므로 동일**하다.
+//     따라서 덮어써도 무해하며, 늦게 쓰는 쪽(libbless)이 이겨도 값이 바뀌지 않는다.
+//   ★env 가 없는 파드는 아무 것도 쓰지 않는다 — 기존처럼 미선언(= strict) 으로 남는다.
+func (w *PodWatcher) writeClassForPod(pod *corev1.Pod) {
+	if w.blessSockDir == "" {
+		return
+	}
+	cls := ""
+	for _, c := range pod.Spec.Containers {
+		for _, e := range c.Env {
+			if e.Name == "KRAKEN_WORKLOAD_CLASS" && (e.Value == "compute" || e.Value == "memory") {
+				cls = e.Value
+			}
+		}
+	}
+	if cls == "" {
+		return // 미선언 — 손대지 않는다(종료 시 삭제가 오염을 담당)
+	}
+	uid := string(pod.UID)
+	w.podToDevicesMu.Lock()
+	devs := append([]string(nil), w.podToDevices[uid]...)
+	w.podToDevicesMu.Unlock()
+	if len(devs) == 0 {
+		// 아직 kubelet 체크포인트에 매핑이 없다(Allocate 직후). 대기열에 넣고
+		// 5초 체크포인트 동기화 틱에서 재시도한다 — 파드 이벤트를 기다리지 않는다.
+		w.classMu.Lock()
+		w.classPending[uid] = cls
+		w.classMu.Unlock()
+		return
+	}
+	w.classMu.Lock()
+	delete(w.classPending, uid)
+	w.classMu.Unlock()
+	for _, devID := range devs {
+		w.writeClassFile(devID, cls, pod.Name)
+		w.classMu.Lock()
+		w.classOwner[devID] = uid
+		w.classMu.Unlock()
+	}
+}
+
+// writePodRefForPod pre-writes <sockDir>/<devID>/podref = "<ns>/<name>/<container>".
+// [내부 시험 4-B] libbless 는 통계 일부를 **stderr 에만** 낸다(mem/ctx/queue/syscall/sm) —
+//   컨테이너 안이라 컨트롤러가 못 읽는다(내부 시험 §3-A). 컨테이너 런타임이 stderr 을
+//   잡으므로 **K8s 로그 API로 읽으면 libbless 를 고치지 않고 확보된다.**
+//   그러려면 컨트롤러가 devID → 파드를 알아야 하는데, 그 매핑은 여기(watcher)에만 있다.
+//   class 선기록과 **같은 파일 패턴**을 쓴다 — 새 통신 경로를 만들지 않는다.
+func (w *PodWatcher) writePodRefForPod(pod *corev1.Pod) {
+	if w.blessSockDir == "" {
+		return
+	}
+	cname := ""
+	for i := range pod.Spec.Containers {
+		for name := range pod.Spec.Containers[i].Resources.Limits {
+			if string(name) == w.resourceName {
+				cname = pod.Spec.Containers[i].Name
+			}
+		}
+	}
+	if cname == "" {
+		return // 우리 리소스를 요청하지 않은 파드 — 손대지 않는다
+	}
+	uid := string(pod.UID)
+	w.podToDevicesMu.Lock()
+	devs := append([]string(nil), w.podToDevices[uid]...)
+	w.podToDevicesMu.Unlock()
+	ref := pod.Namespace + "/" + pod.Name + "/" + cname
+	if len(devs) == 0 {
+		// 아직 체크포인트에 매핑이 없다 — class 선기록과 같은 대기열 경로를 탄다
+		w.classMu.Lock()
+		w.podrefPending[uid] = ref
+		w.classMu.Unlock()
+		return
+	}
+	w.classMu.Lock()
+	delete(w.podrefPending, uid)
+	w.classMu.Unlock()
+	for _, devID := range devs {
+		w.writePodRefFile(devID, ref)
+	}
+}
+
+// writePodRefFile writes one <sockDir>/<devID>/podref. [내부 시험 4-B]
+//   class 선기록과 같은 이유로 **내용이 다르면 다시 쓴다** — devID 는 파드가 끝나면
+//   풀에 돌아가 다음 파드가 같은 ID 를 받는다(내부 시험 R-1 실사고).
+func (w *PodWatcher) writePodRefFile(devID, ref string) {
+	dir := filepath.Join(w.blessSockDir, devID)
+	f := filepath.Join(dir, "podref")
+	if b, err := os.ReadFile(f); err == nil && strings.TrimSpace(string(b)) == ref {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		log.Printf("[watcher][경고] podref 디렉터리 생성 실패 %s: %v — "+
+			"stderr 신호 수집이 이 테넌트에서 비활성된다", dir, err)
+		return
+	}
+	if err := os.WriteFile(f, []byte(ref+"\n"), 0o666); err != nil {
+		// [내부 시험 T-5] 조용한 폴백 금지
+		log.Printf("[watcher][경고] podref 기록 실패 %s: %v — "+
+			"stderr 신호 수집이 이 테넌트에서 비활성된다", f, err)
+		return
+	}
+	log.Printf("[watcher] podref 선기록: %s → %s", devID, ref)
+}
+
+// writeClassFile writes one <sockDir>/<devID>/class file. [내부 시험 R-1]
+//
+//   ★중복 쓰기 방지를 devID 단위로 걸면 안 된다. devID 는 파드가 끝나면 풀에 돌아가
+//     다음 파드가 **같은 ID 를 다시 받는다**. 한 번 썼다고 건너뛰면 이전 회차의 class 가
+//     그대로 남아 반대 성격으로 오판된다(실측: 회차 2에서 시간 축 비 5.89, relaxed 실패).
+//     그래서 내용이 다르면 다시 쓴다 — 파일 쓰기는 값싸고 멱등하다.
+func (w *PodWatcher) writeClassFile(devID, cls, who string) {
+	dir := filepath.Join(w.blessSockDir, devID)
+	if b, err := os.ReadFile(filepath.Join(dir, "class")); err == nil &&
+		strings.TrimSpace(string(b)) == cls {
+		return // 이미 같은 값 — 로그만 줄인다
+	}
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		log.Printf("[watcher][경고] class 선기록 디렉터리 생성 실패 %s: %v — "+
+			"libbless init 을 기다리는 기존 경로로 폴백된다", dir, err)
+		return
+	}
+	f := filepath.Join(dir, "class")
+	if err := os.WriteFile(f, []byte(cls+"\n"), 0o666); err != nil {
+		// [내부 시험 T-5] 조용한 폴백 금지
+		log.Printf("[watcher][경고] class 선기록 실패 %s: %v — "+
+			"libbless init 을 기다리는 기존 경로로 폴백된다", f, err)
+		return
+	}
+	log.Printf("[watcher] class 선기록: %s → %s (%s)", devID, cls, who)
 }
 
 // isPodTerminated returns true when a pod has reached a terminal phase
@@ -357,6 +580,35 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 		log.Printf("[watcher] 매핑 폴백 성공 (pod=%s/%s, %d개 ID)",
 			pod.Namespace, pod.Name, len(devices))
 	}
+	// [내부 시험 R-1] devID 는 재사용된다 — 죽은 파드의 class 를 남기면 다음 파드가
+	//   반대 성격으로 오판된다(실측: class 미선언 시간 축 파드가 memory 로 판정, 비 5.89).
+	//   ★대안(파드 시작 시 미선언 파드가 지우기)을 시험했으나 6축 5회에서 0/5 로
+	//     후퇴했다(raw/r1_5rounds_final.txt). 검증된 이 경로를 유지한다.
+	if w.blessSockDir != "" {
+		for _, devID := range devices {
+			// [내부 시험 3부] 소유자가 이 파드일 때만 지운다. 이미 다음 파드가
+			//   선기록했다면(종료 이벤트 지연) 그 기록을 보존한다.
+			w.classMu.Lock()
+			owner := w.classOwner[devID]
+			mine := owner == "" || owner == string(pod.UID)
+			if mine {
+				delete(w.classOwner, devID)
+			}
+			w.classMu.Unlock()
+			if !mine {
+				log.Printf("[watcher] class 삭제 생략: %s — 이미 다음 파드(%s)가 소유 "+
+					"(종료 이벤트 지연, pod=%s)", devID, owner[:8], pod.Name)
+				continue
+			}
+			_ = os.Remove(filepath.Join(w.blessSockDir, devID, "class"))
+			// [내부 시험 4-B] podref 도 함께 지운다. 남겨두면 devID 가 풀에 돌아가
+			//   다음 파드가 같은 ID 를 받았을 때 **이전 파드의 로그를 읽는다**
+			//   (실측: decode 회차에서 두 테넌트가 같은 파드를 가리켰다).
+			//   class 와 같은 계열의 devID 재사용 오염(내부 시험 R-1)이다.
+			_ = os.Remove(filepath.Join(w.blessSockDir, devID, "podref"))
+		}
+	}
+
 	// Remove from local map so we don't deregister twice.
 	w.podToDevicesMu.Lock()
 	delete(w.podToDevices, string(pod.UID))
@@ -448,6 +700,44 @@ func (w *PodWatcher) runReconcile() {
 	}
 }
 
+// sweepPrewrites removes stale class/podref files for devIDs no live pod holds.
+//   ★소켓 파일(*.sock)은 건드리지 않는다 — 죽은 소켓은 feeder 의 sockAlive() 활성
+//     검사가 담당한다(내부 시험). 두 곳에서 같은 것을 관리하면 경합이 난다.
+func (w *PodWatcher) sweepPrewrites(inUse map[string]bool) {
+	if w.blessSockDir == "" {
+		return
+	}
+	ents, err := os.ReadDir(w.blessSockDir)
+	if err != nil {
+		rngdWarnOnceLike("sweep_dir", fmt.Sprintf(
+			"선기록 정리: 디렉터리 조회 실패 %s: %v — 이번 주기는 건너뛴다", w.blessSockDir, err))
+		return
+	}
+	cut := time.Now().Add(-reconcileGrace)
+	n := 0
+	for _, e := range ents {
+		if !e.IsDir() || inUse[e.Name()] {
+			continue
+		}
+		for _, f := range []string{"class", "podref"} {
+			p := filepath.Join(w.blessSockDir, e.Name(), f)
+			st, err := os.Stat(p)
+			if err != nil || !st.ModTime().Before(cut) {
+				continue // 없거나, 유예 안 — 건드리지 않는다
+			}
+			if err := os.Remove(p); err != nil {
+				rngdWarnOnceLike("sweep_rm", fmt.Sprintf(
+					"선기록 정리 실패 %s: %v — 낡은 값이 다음 파드로 샐 수 있다", p, err))
+				continue
+			}
+			n++
+		}
+	}
+	if n > 0 {
+		log.Printf("[watcher] 선기록 정리: %d개 (유예 %s 경과, 점유 중 아님)", n, reconcileGrace)
+	}
+}
+
 func (w *PodWatcher) reconcileOnce() {
 	if w.listAllocated == nil || w.isRegistered == nil {
 		return // 배선되지 않음 — 무해하게 건너뛴다
@@ -478,6 +768,16 @@ func (w *PodWatcher) reconcileOnce() {
 			orphans = append(orphans, id)
 		}
 	}
+	// [내부 시험 4부] 선기록 파일 정리. 파드를 --force 로 지우면 종료 이벤트 경로를
+	//   타지 않아 class/podref 가 남는다(실측: class 177개, podref 159개).
+	//   ★안전장치 둘 — 유래를 함께 적는다(T-7):
+	//     ① live 조회 실패면 이 함수가 위에서 이미 return 한다. 실패를 "파드 없음"으로
+	//        읽고 전량 삭제하면 **살아있는 파드의 class 가 사라진다.** libbless 는 init
+	//        때 한 번만 쓰므로 복구되지 않고, 짝짓기가 strict 로 무너진다
+	//        (내부 시험 R-1 이 실사고로 얻은 것과 같은 결과).
+	//     ② mtime 유예 — 갓 할당된 devID 의 선기록을 지우면 같은 사고가 난다.
+	//        reconcileGrace 를 그대로 쓴다(새 상수를 만들지 않는다).
+	w.sweepPrewrites(inUse)
 	if len(orphans) == 0 {
 		return
 	}
@@ -535,4 +835,14 @@ func buildRestConfig(kubeconfig string) (*rest.Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// rngdWarnOnceLike — 같은 사유는 1회만 (내부 시험 T-5). rngd 쪽 헬퍼와 같은 형태이나
+//   패키지 내 중복 선언을 피하려 별도 이름을 쓴다.
+var watcherWarned sync.Map
+
+func rngdWarnOnceLike(key, msg string) {
+	if _, dup := watcherWarned.LoadOrStore(key, true); !dup {
+		log.Printf("[watcher][경고] %s", msg)
+	}
 }

@@ -6,6 +6,9 @@
 # 쪽에서 기동 실패로 드러난다. 조용한 오독 대신 명시 처리).
 set -e
 
+# [내부 시험 2부] 배포 검증 스탬프 — deploy_verify 가 이 줄을 읽는다.
+echo "[controller] build=$(cat /opt/kraken/BUILD_STAMP 2>/dev/null || echo unstamped)"
+
 GROUP="${KRAKEN_GROUP:-default}"
 SHM="/dev/shm/kraken_${GROUP}"
 
