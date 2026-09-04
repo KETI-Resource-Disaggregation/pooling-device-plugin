@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log"
 	"os"
+	"path/filepath"
 	"os/signal"
 	"syscall"
 )
@@ -59,6 +60,18 @@ func main() {
 			"마운트 + BLESS_SPACE_MODE=mps_env 주입 (내부 시험 Part B)")
 	blessSockDir := flag.String("bless-sock-dir", "",
 		"호스트 디렉토리 — 컨테이너 /tmp 로 마운트해 bless 제어 소켓을 호스트에 노출")
+	tracerSO := flag.String("tracer-so", "",
+		"kernel_tracer.so 호스트 경로 — --cupti-dir 과 함께 지정 시 GPU Allocate 가 "+
+			"CUPTI 커널 관측을 LD_PRELOAD 주입 (내부 시험). 기본 꺼짐")
+	cuptiDir := flag.String("cupti-dir", "",
+		"libcupti.so.12 가 있는 호스트 디렉토리 — --tracer-so 와 짝 (내부 시험)")
+	tracerFlushMS := flag.Int("tracer-flush-ms", 100,
+		"KTRACE_FLUSH_MS — 커널 레코드 플러시 주기 (내부 시험 검증 구성)")
+	tracerBufKB := flag.Int("tracer-buf-kb", 64,
+		"KTRACE_BUF_KB — CUPTI 활동 버퍼 크기 (내부 시험 검증 구성)")
+	fastTeardownDir := flag.String("fast-teardown-dir", "",
+		"sitecustomize.py 가 든 호스트 디렉터리 — 지정 시 GPU Allocate 가 "+
+			"PYTHONPATH + BLESS_FAST_TEARDOWN=1 을 주입 (내부 시험). 기본 꺼짐")
 	flag.Parse()
 
 	// 모드별 기본 resource 이름 (기존 slice 동작 보존).
@@ -74,6 +87,16 @@ func main() {
 	// [내부 시험 2부] 배포 검증 — 도는 바이너리가 의도한 소스인지 대조할 근거.
 	//   태그만으로는 "같은 태그·다른 내용"(내부 시험)을 못 잡는다.
 	log.Printf("[main] build=%s", buildStamp)
+	// [내부 시험] 스탬프를 파일로도 남긴다 — kubelet 로그는 회전한다.
+	//   내부 시험 0부에서 실제로 발생: 파드 기동 2.5시간 뒤 build= 줄이 로그에서
+	//   밀려나 deploy_verify 가 **정상 배포를 실패로 판정**했다. 로그가 사라져도
+	//   실행체가 남긴 근거가 있어야 한다. 파일 mtime 을 파드 기동 시각과 대조하면
+	//   구 파드가 남긴 잔재로 오판할 여지도 없다(deploy_verify 가 확인).
+	if err := os.WriteFile("/var/lib/kraken/stamp-plugin",
+		[]byte(buildStamp+"\n"), 0o644); err != nil {
+		log.Printf("[main][경고] 스탬프 파일 기록 실패: %v — "+
+			"deploy_verify 는 로그 경로로만 검증하게 된다", err)
+	}
 	log.Printf("[main] KRAKEN Device Plugin 시작 (mode=%s dry-run=%v)",
 		map[bool]string{true: "LSU", false: "slice"}[*lsuMode], *dryRun)
 	log.Printf("[main]   resource    = %s", *resourceName)
@@ -147,8 +170,70 @@ func main() {
 			*mpsPipeDir)
 	}
 	if *blessSO != "" {
+		// [내부 시험 T-5/T-7] 주입 대상이 호스트에 없으면 **조용히 넘어가지 않는다.**
+		//   파일이 없으면 kubelet 이 hostPath 를 빈 디렉토리로 만들어 주므로
+		//   LD_PRELOAD 는 실패하고 워크로드는 그냥 제어 없이 돈다 — 지금까지
+		//   이 경로에 검증이 없었다(내부 시험 1-B 에서 확인). 기동 시 거부한다.
+		if st, err := os.Stat(*blessSO); err != nil || st.IsDir() {
+			log.Fatalf("[main] --bless-so=%s 를 열 수 없다(err=%v) — "+
+				"주입이 조용히 무력화되므로 기동을 거부한다", *blessSO, err)
+		}
 		log.Printf("[main] libbless 주입 활성: so=%s sock-dir=%s",
 			*blessSO, *blessSockDir)
+	}
+
+	// [내부 시험] CUPTI 커널 관측 주입 — 기본 꺼짐(둘 다 지정해야 켜진다).
+	if (*tracerSO == "") != (*cuptiDir == "") {
+		log.Fatalf("[main] --tracer-so 와 --cupti-dir 은 함께 지정해야 한다 "+
+			"(tracer-so=%q cupti-dir=%q) — 한쪽만으로는 tracer 가 libcupti 를 "+
+			"찾지 못해 워크로드가 기동하지 못한다", *tracerSO, *cuptiDir)
+	}
+	if *tracerSO != "" {
+		if st, err := os.Stat(*tracerSO); err != nil || st.IsDir() {
+			log.Fatalf("[main] --tracer-so=%s 를 열 수 없다(err=%v) — "+
+				"LD_PRELOAD 실패로 **워크로드 파드가 기동하지 못한다**. 거부한다",
+				*tracerSO, err)
+		}
+		cuptiSO := filepath.Join(*cuptiDir, "libcupti.so.12")
+		if st, err := os.Stat(cuptiSO); err != nil || st.IsDir() {
+			log.Fatalf("[main] %s 를 열 수 없다(err=%v) — 거부한다", cuptiSO, err)
+		}
+		if *blessSockDir == "" {
+			log.Fatalf("[main] CUPTI 주입은 --bless-sock-dir 이 필요하다 — " +
+				"KTRACE_OUT(/tmp/trace.txt)이 호스트로 나올 자리가 없다")
+		}
+		plugin.tracerSO = *tracerSO
+		plugin.cuptiDir = *cuptiDir
+		plugin.tracerFlushMS = *tracerFlushMS
+		plugin.tracerBufKB = *tracerBufKB
+		log.Printf("[main] CUPTI 커널 관측 주입 활성: tracer=%s cupti=%s "+
+			"flush=%dms buf=%dKB", *tracerSO, *cuptiDir, *tracerFlushMS, *tracerBufKB)
+	}
+
+	// [내부 시험 3-B] 종료 감지 자동 등록 — controller 와 **같은 스위치**를 쓴다.
+	//   플래그를 따로 두면 둘이 어긋난 채로 돌 수 있다(한쪽만 켜지면 등록은
+	//   되는데 소비자가 없거나, 소비자는 있는데 등록이 없다).
+	boosterOn := os.Getenv("KRAKEN_BOOSTER") == "1"
+	if boosterOn {
+		log.Printf("[main] 종료 감지 자동 등록 활성 (KRAKEN_BOOSTER=1) — " +
+			"Allocate 가 Booster 에 등록하고 파드 종료 시 해제한다")
+	}
+	plugin.boosterRegister = boosterOn
+
+	// [내부 시험] 빠른 종료 주입 — 기본 꺼짐. T-7: libbless/tracer 경로와 같은
+	//   기동 시 존재 검증을 붙인다. 여기서 거부하지 않으면 PYTHONPATH 만 걸리고
+	//   sitecustomize 는 없는 상태가 되어 **워크로드가 아무 일 없이 그냥 돈다** —
+	//   내부 시험 이 --bless-so 에서 찾아낸 것과 정확히 같은 조용한 무력화다.
+	if *fastTeardownDir != "" {
+		sc := filepath.Join(*fastTeardownDir, "sitecustomize.py")
+		if st, err := os.Stat(sc); err != nil || st.IsDir() {
+			log.Fatalf("[main] %s 를 열 수 없다(err=%v) — PYTHONPATH 만 걸리고 "+
+				"빠른 종료는 무동작이 된다. 기동을 거부한다", sc, err)
+		}
+		plugin.fastTeardownDir = *fastTeardownDir
+		log.Printf("[main] 빠른 종료 주입 활성: dir=%s (PYTHONPATH + "+
+			"BLESS_FAST_TEARDOWN=1). ⚠️ 파이썬이 아닌 워크로드에서는 무동작이며 "+
+			"플러그인은 그것을 알 수 없다", *fastTeardownDir)
 	}
 
 	// ── dry-run: 노출·Allocate 매핑만 출력하고 종료 ───────────────────────────
@@ -221,6 +306,7 @@ func main() {
 		watcher.SetAllocatedLister(plugin.AllocatedOlderThan) // [내부 시험 Part D]
 		// [내부 시험 R-1] class 선기록 — libbless init 을 기다리지 않고 파드 env 에서 즉시 쓴다.
 		watcher.SetBlessSockDir(*blessSockDir)
+		watcher.booster = boosterOn        // [내부 시험] 종료 시 Booster 해제
 		// 내부 시험: NPU 모델 슬롯 소멸 자동 정리 + DS 재기동 복원(라이브 파드 필터
 		// — stale checkpoint 엔트리의 고아 재등록 차단)
 		for _, m := range npuModels {

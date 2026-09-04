@@ -7,7 +7,11 @@
 set -e
 
 # [내부 시험 2부] 배포 검증 스탬프 — deploy_verify 가 이 줄을 읽는다.
-echo "[controller] build=$(cat /opt/kraken/BUILD_STAMP 2>/dev/null || echo unstamped)"
+STAMP="$(cat /opt/kraken/BUILD_STAMP 2>/dev/null || echo unstamped)"
+echo "[controller] build=$STAMP"
+# [내부 시험] 로그 회전 대비 — 스탬프를 파일로도 남긴다(§0 참조).
+mkdir -p /var/lib/kraken && printf '%s\n' "$STAMP" > /var/lib/kraken/stamp-controller \
+  || echo "[controller][경고] 스탬프 파일 기록 실패 — deploy_verify 는 로그 경로만 쓴다"
 
 GROUP="${KRAKEN_GROUP:-default}"
 SHM="/dev/shm/kraken_${GROUP}"

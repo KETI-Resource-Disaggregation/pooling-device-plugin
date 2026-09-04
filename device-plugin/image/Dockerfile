@@ -32,6 +32,13 @@ RUN pip3 install --no-cache-dir "furiosa-sdk==0.10.2" "numpy<2"
 # /opt/kraken 레이아웃 (COPY 순서 = 변경 빈도 낮은 것부터)
 COPY --from=build /kraken-device-plugin      /opt/kraken/kraken-device-plugin
 COPY device-plugin/image/lib/               /opt/kraken/lib/
+# [내부 시험] 빠른 종료용 sitecustomize — 정본은 bench/sitecustomize.py 하나다
+#   (내부 시험 이 만든 파일. 이미지가 들고 있어야 라이브 주입이 가능하다).
+COPY bench/sitecustomize.py                 /opt/kraken/py/sitecustomize.py
+# [내부 시험] admission webhook — 호스트 프로세스가 아니라 파드로 상주한다.
+#   device-plugin 이미지에 얹는다: python3 런타임이 이미 있고, 이미지가 하나면
+#   빌드 스탬프·배포 검증 경로도 하나다(재현 자산을 늘리지 않는다 — 내부 시험 교훈).
+COPY webhook/webhook_server.py              /opt/kraken/webhook/webhook_server.py
 COPY controller/                            /opt/kraken/controller/
 # [내부 시험 1-A] 작업 특성 분석 계층. 내부 시험 에서 **이 디렉터리가 이미지에 없어서**
 #   Deep Scanner 6항목의 라이브 호출자가 0개였다.

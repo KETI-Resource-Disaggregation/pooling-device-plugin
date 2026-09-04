@@ -212,6 +212,18 @@ func (c *ControllerClient) FeederDeregister(tenant string) error {
 	return c.feederPost("/feeder/deregister", map[string]interface{}{"tenant": tenant})
 }
 
+// BoosterRegister registers a tenant with the Turnaround Booster (내부 시험).
+//   alivePath = 생존 신호 glob. pid 는 Allocate 시점에 알 수 없어 0 을 보낸다.
+func (c *ControllerClient) BoosterRegister(tenant, gpu, alivePath string) error {
+	return c.feederPost("/booster/register", map[string]interface{}{
+		"tenant": tenant, "pid": 0, "gpu": gpu, "alive_path": alivePath})
+}
+
+// BoosterDeregister removes a tenant from the Booster (내부 시험 — devID 재사용 오염 방지).
+func (c *ControllerClient) BoosterDeregister(tenant string) error {
+	return c.feederPost("/booster/deregister", map[string]interface{}{"tenant": tenant})
+}
+
 // FeederRatios updates target ratios (재분배 정책 B — opt-in).
 func (c *ControllerClient) FeederRatios(ratios map[string]float64, reason string) error {
 	return c.feederPost("/feeder/ratios", map[string]interface{}{

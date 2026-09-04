@@ -64,6 +64,8 @@ type PodWatcher struct {
 	isRegistered  func(string) bool
 	listAllocated func(time.Duration) []string // [내부 시험] 재조정 루프 입력(유예 경과분만)
 	forget        func(string)
+	// [내부 시험] Booster 자동 등록이 켜졌을 때만 해제 호출을 낸다.
+	booster       bool
 	k8sClient     kubernetes.Interface
 
 	// [내부 시험 R-1] class 선기록용 — plugin 의 bless 소켓 디렉터리.
@@ -642,6 +644,7 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 			if w.forget != nil {
 				w.forget(deviceID)
 			}
+			w.boosterForget(deviceID)
 			log.Printf("[watcher] deregister 완료: pod=%s/%s device=%s",
 				pod.Namespace, pod.Name, deviceID)
 		case stderrors.Is(err, ErrTenantNotFound):
@@ -703,6 +706,21 @@ func (w *PodWatcher) runReconcile() {
 // sweepPrewrites removes stale class/podref files for devIDs no live pod holds.
 //   ★소켓 파일(*.sock)은 건드리지 않는다 — 죽은 소켓은 feeder 의 sockAlive() 활성
 //     검사가 담당한다(내부 시험). 두 곳에서 같은 것을 관리하면 경합이 난다.
+// boosterForget removes a tenant from the Turnaround Booster (내부 시험).
+//
+//	★해제를 빠뜨리면 devID 가 재사용됐을 때 **이전 파드의 생존 신호 경로**로
+//	  판정한다. class·podref 가 종료 시 삭제를 두는 것과 같은 이유다
+//	  (T-7 — 내부 시험 §5-4 에서 이 삭제를 빠뜨려 사고가 났다).
+func (w *PodWatcher) boosterForget(deviceID string) {
+	if !w.booster || w.controller == nil {
+		return
+	}
+	if err := w.controller.BoosterDeregister(deviceID); err != nil {
+		log.Printf("[watcher][경고] Booster 해제 실패 device=%s: %v — "+
+			"이 devID 가 재사용되면 이전 등록으로 판정될 수 있다", deviceID, err)
+	}
+}
+
 func (w *PodWatcher) sweepPrewrites(inUse map[string]bool) {
 	if w.blessSockDir == "" {
 		return
@@ -789,6 +807,7 @@ func (w *PodWatcher) reconcileOnce() {
 			if w.forget != nil {
 				w.forget(id)
 			}
+			w.boosterForget(id)
 			log.Printf("[watcher] 재조정 회수 완료: %s", id)
 		case stderrors.Is(err, ErrTenantNotFound):
 			// 컨트롤러엔 이미 없다 — 로컬 기록만 정리
