@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -433,6 +434,73 @@ func (p *DevicePlugin) AllocatedOlderThan(d time.Duration) []string {
 		return true
 	})
 	return out
+}
+
+// RestoreAllocations reseeds p.allocations from the kubelet checkpoint after a
+// plugin restart. [내부 시험 5-A 실측 결함 수정]
+//
+// ★없으면: 재기동 후 RequestedUnits 가 전부 (0,false) → bless_feeder 의 scan 이
+//   라이브 소켓을 stale 로 배제 → feeder 재등록 0건 → 이미 armed(time_mode=1)인
+//   파드는 time_add 공급이 끊겨 커널 게이트에서 **영구 동결**된다
+//   (실측: e140-victim kernels=54 정지. 파드는 Running 이라 아무 경보도 없다 —
+//   조용한 사고, T-5. entrypoint 원자 교체(1-A)로 안 죽게 된 파드가 이번엔 굶었다).
+//   NPU 모델 슬롯의 RestoreFromCheckpoint(내부 시험)와 같은 계열의 복원이다.
+//
+// canonical devID = Allocate 가 소켓 디렉터리를 마운트한 ID(= controller tenant_id).
+//   체크포인트는 ID 순서를 보장하지 않고, 소켓 **디렉터리**는 지난 할당들의 잔재로
+//   거의 전부 실존한다(실측: 178개 전부) — 디렉터리 유무로는 못 고른다.
+//   ★라이브 bless-*.sock 이 있는 ID(findBlessSock, 생사 확인 포함)가 canonical 이다.
+//   소켓이 아직 없으면(libbless init 전) 복원 보류 — 그 상태로는 와이어러도 어차피
+//   배선할 수 없고, init 되면 다음 복원 기회가 없으므로 경고를 남긴다.
+//   tenantIdx 는 재기동 후 알 수 없어 -1 로 둔다(그 값의 소비처는 Allocate 시
+//   env 주입뿐이라 복원 경로에서는 쓰이지 않는다).
+func (p *DevicePlugin) RestoreAllocations(checkpointPath, resourceName, sockDir string) int {
+	if sockDir == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(checkpointPath)
+	if err != nil {
+		log.Printf("[plugin] 할당 복원 생략: checkpoint 읽기 실패 (%v)", err)
+		return 0
+	}
+	var cp checkpointData
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		log.Printf("[plugin] 할당 복원 생략: checkpoint 파싱 실패 (%v)", err)
+		return 0
+	}
+	n := 0
+	for _, entry := range cp.Data.PodDeviceEntries {
+		if entry.ResourceName != resourceName {
+			continue
+		}
+		ids := entry.allDeviceIDs()
+		if len(ids) == 0 {
+			continue
+		}
+		canonical := ""
+		for _, id := range ids {
+			if findBlessSock(filepath.Join(sockDir, id)) != "" {
+				canonical = id
+				break
+			}
+		}
+		if canonical == "" {
+			// libbless 가 아직 init 전이었거나 이미 정리된 파드 —
+			// 조용히 넘기지 않는다(T-5).
+			log.Printf("[plugin] 할당 복원 보류: pod=%s units=%d — 라이브 bless 소켓 미발견",
+				entry.PodUID, len(ids))
+			continue
+		}
+		if _, exists := p.allocations.Load(canonical); exists {
+			continue
+		}
+		p.allocations.Store(canonical,
+			allocationRecord{tenantIdx: -1, units: len(ids), at: time.Now()})
+		log.Printf("[plugin] 할당 복원: device=%s units=%d (pod=%s, checkpoint)",
+			canonical, len(ids), entry.PodUID)
+		n++
+	}
+	return n
 }
 
 // ForgetDevice drops the local allocation record after a successful deregister.

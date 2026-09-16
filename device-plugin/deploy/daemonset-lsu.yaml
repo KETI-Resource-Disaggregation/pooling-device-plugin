@@ -57,7 +57,7 @@ spec:
       containers:
         # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
         - name: plugin
-          image: kraken-device-plugin:exp137
+          image: kraken-device-plugin:exp145
           imagePullPolicy: IfNotPresent
           args:
             - --lsu
@@ -70,11 +70,34 @@ spec:
             - --bless-sock-dir=/var/lib/kraken/socks
             # 내부 시험 Part B: MPS 위임 모드 — 제거하면 Part B 롤백 (ROLLBACK.md)
             - --mps-pipe-dir=/tmp/nvidia-mps
+            # [내부 시험 1-B] tracer 경로 — 라이브 DS 와 정합(내부 시험에서 레포 yaml에
+            #   없던 것을 승계). 경로 지정 = 준비물일 뿐이고, 주입 여부는 아래
+            #   KRAKEN_TRACER 가 정한다(기본 꺼짐, 내부 시험 1-C).
+            - --tracer-so=/var/lib/kraken/lib/kernel_tracer.so
+            - --cupti-dir=/usr/local/cuda-12.9/extras/CUPTI/lib64
+            # [내부 시험 4부] 빠른 해지 — **기본 켜짐**. 경로는 entrypoint place()
+            #   가 반드시 놓는 자리. 끄기는 아래 KRAKEN_FAST_TEARDOWN=0.
+            - --fast-teardown-dir=/var/lib/kraken/py
           env:
+            # [내부 시험 4부] 빠른 해지 스위치 — 코드 기본(켜짐)과 일치시킨 "1".
+            #   해지 22.95% 단축(n=100·지터, 목표 10%)·파일 유실 해소(레지스트리
+            #   flush 0.1ms). 파드 단위 opt-out 불가 — Allocate 는 파드 정체를
+            #   모른다(tracer와 같은 한계). 노드 단위로 끄려면 이 값을 "0".
+            - name: KRAKEN_FAST_TEARDOWN
+              value: "1"
+            # [내부 시험 1-C] CUPTI tracer 주입 스위치 — 기본 꺼짐. 코드 기본값과
+            #   일치("0"). 켜면 이 노드의 **모든** GPU Allocate 에 주입된다
+            #   (파드 단위 불가 — Allocate 는 파드 정체를 모른다).
+            - name: KRAKEN_TRACER
+              value: "0"
             # [내부 시험] 종료 감지 스위치 — controller 와 **같은 값**을 쓴다.
             #   plugin 은 이 값으로 (ㄱ) Allocate 시 Booster 자동 등록,
             #   (ㄴ) 이벤트 생산자(term_online) 기동을 결정한다. 기본 꺼짐.
             - name: KRAKEN_BOOSTER
+              value: "0"
+            # [내부 시험 2-E] Deep Scanner 관측 연결 — 기본 꺼짐(opt-in).
+            #   꺼지면 obs_class 를 읽지 않아 기존 동작과 한 비트도 다르지 않다.
+            - name: KRAKEN_SCANNER_LINK
               value: "0"
             - name: NODE_NAME
               valueFrom:
@@ -116,7 +139,7 @@ spec:
 
         # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
         - name: controller
-          image: kraken-device-plugin:exp137
+          image: kraken-device-plugin:exp145
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-controller.sh"]
           env:
@@ -137,6 +160,12 @@ spec:
             # [내부 시험 4-B] 제어 적용 여부 탐지 — **기본 켜짐으로 바꿨다.**
             #   로그만 내고 배치를 막지 않으며, webhook 이 못 미치는 경로
             #   (valueFrom, webhook 장애, 네임스페이스 누락)를 보는 유일한 수단이다.
+            # [내부 시험 2-B 5] ControlModeSwitched 이벤트의 involvedObject 이름.
+            - name: KRAKEN_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: spec.nodeName
             - name: KRAKEN_CTLCHECK
               value: "1"
           volumeMounts:
@@ -212,7 +241,7 @@ data:
         "Furiosa Warboy": { "lsu": 18, "throughput_img_s": null, "measured": false, "note": "NPU, 미실측" }
       },
       "default_lsu": 50,
-      "overcommit_factor": 1.0
+      "overcommit_factor": 1.35
     }
 
 ---
@@ -241,6 +270,19 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "patch"]
+  # [내부 시험 3부] K8s Event 발행 — ControlModeSwitched(내부 시험 신설)와
+  #   SliceCreated/SliceDestroyed(내부 시험)가 mode_event.py 로 API 직접 POST 한다.
+  #   ★내부 시험 부수 발견: 이 권한이 지금까지 없어서 기존 ControlModeSwitched
+  #     발행도 라이브에서는 403 이었다(경로만 있고 권한이 없었다).
+  #   create 만 — 중복은 결정적 이름(kraken-slice-*-<podUID>)의 409 로 걸러진다.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+  # [내부 시험 2부] /metrics 의 원격 풀 계열(kraken_remote_*) — controller 가
+  #   RemotePool CR 을 SA 토큰으로 읽는다(스텁은 호스트 kubectl 이었음). 읽기 전용.
+  - apiGroups: ["keti.re.kr"]
+    resources: ["remotepools"]
+    verbs: ["get", "list"]
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1

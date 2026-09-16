@@ -8,16 +8,25 @@
 set -e
 
 mkdir -p /var/lib/kraken/lib /var/lib/kraken/socks
-cp -f /opt/kraken/lib/libbless.so   /var/lib/kraken/lib/libbless.so
-cp -f /opt/kraken/lib/gating_lib.so /var/lib/kraken/lib/gating_lib.so
+
+# [내부 시험 1-A] 원자 교체 — cp -f(O_TRUNC 제자리 덮어쓰기)는 이 .so 를 mmap 한
+#   실행 중 LSU 파드를 죽인다(내부 시험 §11 사고, 내부 시험 5-D에서 20/20 사망 —
+#   내용이 같아도 죽는다). rename(2)은 원자적이고 기존 매핑은 옛 inode 를 계속
+#   잡으므로 무영향(내부 시험 5-D: install+mv 20/20 생존).
+#   임시 파일은 대상과 같은 디렉터리(같은 파일시스템)에 만들어야 mv 가
+#   rename(2)으로 떨어진다. 실패 시 임시 파일을 남기지 않는다.
+place(){ install -m 0755 "$1" "$2.tmp.$$" && mv -f "$2.tmp.$$" "$2" || { rm -f "$2.tmp.$$"; return 1; }; }
+place /opt/kraken/lib/libbless.so   /var/lib/kraken/lib/libbless.so
+place /opt/kraken/lib/gating_lib.so /var/lib/kraken/lib/gating_lib.so
 # [내부 시험] CUPTI 커널 트레이서 — libbless 와 같은 hostPath 경로로 내린다.
 #   플러그인이 --tracer-so 로 이 파일을 가리킨다(기본 꺼짐이라 없어도 무해하지만,
 #   이미지가 들고 있어야 노드 재구축 후에도 켤 수 있다).
-cp -f /opt/kraken/lib/kernel_tracer.so /var/lib/kraken/lib/kernel_tracer.so
+place /opt/kraken/lib/kernel_tracer.so /var/lib/kraken/lib/kernel_tracer.so
 # [내부 시험] 빠른 종료용 sitecustomize 를 hostPath 로 — Allocate 가 이 디렉터리를
 #   PYTHONPATH 로 워크로드에 마운트한다(--fast-teardown-dir). .so 들과 같은 규약.
+#   (.py 도 place — import 중 truncate 창을 밟으면 워크로드 기동이 깨진다)
 mkdir -p /var/lib/kraken/py
-cp -f /opt/kraken/py/sitecustomize.py /var/lib/kraken/py/sitecustomize.py
+place /opt/kraken/py/sitecustomize.py /var/lib/kraken/py/sitecustomize.py
 echo "[entrypoint-plugin] hostPath 배치 완료: $(md5sum /var/lib/kraken/lib/*.so | awk '{print $1" "$2}' | tr '\n' ' ')"
 
 # controller 사이드카 대기 (기동 순서 비결정 대비, 최대 60s)

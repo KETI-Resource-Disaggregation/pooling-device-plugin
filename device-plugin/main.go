@@ -69,9 +69,13 @@ func main() {
 		"KTRACE_FLUSH_MS — 커널 레코드 플러시 주기 (내부 시험 검증 구성)")
 	tracerBufKB := flag.Int("tracer-buf-kb", 64,
 		"KTRACE_BUF_KB — CUPTI 활동 버퍼 크기 (내부 시험 검증 구성)")
-	fastTeardownDir := flag.String("fast-teardown-dir", "",
-		"sitecustomize.py 가 든 호스트 디렉터리 — 지정 시 GPU Allocate 가 "+
-			"PYTHONPATH + BLESS_FAST_TEARDOWN=1 을 주입 (내부 시험). 기본 꺼짐")
+	// [내부 시험 4부] 기본 켜짐으로 전환. 경로 기본값 = entrypoint 가 place() 로
+	//   반드시 놓는 자리(entrypoint-plugin.sh:28-29). 켜고 끄기는 아래
+	//   KRAKEN_FAST_TEARDOWN 스위치가 맡는다(코드 기본=DS env="1" 일치).
+	fastTeardownDir := flag.String("fast-teardown-dir", "/var/lib/kraken/py",
+		"sitecustomize.py 가 든 호스트 디렉터리 — GPU Allocate 가 "+
+			"PYTHONPATH + BLESS_FAST_TEARDOWN=1 을 주입 (내부 시험·144). "+
+			"KRAKEN_FAST_TEARDOWN=0 이면 주입하지 않는다")
 	flag.Parse()
 
 	// 모드별 기본 resource 이름 (기존 slice 동작 보존).
@@ -182,13 +186,29 @@ func main() {
 			*blessSO, *blessSockDir)
 	}
 
-	// [내부 시험] CUPTI 커널 관측 주입 — 기본 꺼짐(둘 다 지정해야 켜진다).
+	// [내부 시험] CUPTI 커널 관측 주입 준비물 — 경로는 짝으로만 유효하다.
 	if (*tracerSO == "") != (*cuptiDir == "") {
 		log.Fatalf("[main] --tracer-so 와 --cupti-dir 은 함께 지정해야 한다 "+
 			"(tracer-so=%q cupti-dir=%q) — 한쪽만으로는 tracer 가 libcupti 를 "+
 			"찾지 못해 워크로드가 기동하지 못한다", *tracerSO, *cuptiDir)
 	}
-	if *tracerSO != "" {
+	// [내부 시험 1-C] 주입 스위치 — KRAKEN_TRACER=1 일 때만 주입한다. 기본 꺼짐.
+	//   내부 시험 확인: 플래그만 있으면 전 GPU Allocate 에 무조건 주입됐다(기록량
+	//   파드당 최대 9.2MB/s — 상시 적재를 막아온 근거와 충돌). 스위치 형태는
+	//   KRAKEN_REDIST/BOOSTER/CTLCHECK 패턴을 따르고, 코드 기본값과 DS env 를
+	//   "0"으로 일치시킨다(KRAKEN_CTLCHECK 처럼 어긋나는 상태를 만들지 않는다).
+	//   파드 단위 스위치는 불가 — device plugin Allocate 요청에는 device ID 만
+	//   오고 파드 정체가 없다(kubelet API 한계). 노드 단위로 둔다.
+	tracerOn := os.Getenv("KRAKEN_TRACER") == "1"
+	if tracerOn && *tracerSO == "" {
+		log.Fatalf("[main] KRAKEN_TRACER=1 인데 --tracer-so/--cupti-dir 미지정 — " +
+			"주입할 파일 경로가 없다. 조용히 무시하지 않고 기동을 거부한다 (T-5)")
+	}
+	if *tracerSO != "" && !tracerOn {
+		log.Printf("[main] CUPTI tracer 준비됨(경로 지정) — 주입은 꺼짐 " +
+			"(KRAKEN_TRACER != 1). 켜려면 DS env KRAKEN_TRACER=1")
+	}
+	if *tracerSO != "" && tracerOn {
 		if st, err := os.Stat(*tracerSO); err != nil || st.IsDir() {
 			log.Fatalf("[main] --tracer-so=%s 를 열 수 없다(err=%v) — "+
 				"LD_PRELOAD 실패로 **워크로드 파드가 기동하지 못한다**. 거부한다",
@@ -224,16 +244,24 @@ func main() {
 	//   기동 시 존재 검증을 붙인다. 여기서 거부하지 않으면 PYTHONPATH 만 걸리고
 	//   sitecustomize 는 없는 상태가 되어 **워크로드가 아무 일 없이 그냥 돈다** —
 	//   내부 시험 이 --bless-so 에서 찾아낸 것과 정확히 같은 조용한 무력화다.
-	if *fastTeardownDir != "" {
+	// [내부 시험 4부] 기본 켜짐 — 끄려면 KRAKEN_FAST_TEARDOWN=0.
+	//   근거: 파일 유실 기전 해소(레지스트리 flush, 실측 0.1ms·바이트 일치) +
+	//   해지 22.95% 단축(n=100, 목표 10% 대비 2.3배). flush 유무 차이는
+	//   +9.1ms(0.47%)로 잡음과 구분되지 않는다(Mann-Whitney p=0.61).
+	ftOn := os.Getenv("KRAKEN_FAST_TEARDOWN") != "0"
+	if ftOn && *fastTeardownDir != "" {
 		sc := filepath.Join(*fastTeardownDir, "sitecustomize.py")
 		if st, err := os.Stat(sc); err != nil || st.IsDir() {
 			log.Fatalf("[main] %s 를 열 수 없다(err=%v) — PYTHONPATH 만 걸리고 "+
 				"빠른 종료는 무동작이 된다. 기동을 거부한다", sc, err)
 		}
 		plugin.fastTeardownDir = *fastTeardownDir
-		log.Printf("[main] 빠른 종료 주입 활성: dir=%s (PYTHONPATH + "+
-			"BLESS_FAST_TEARDOWN=1). ⚠️ 파이썬이 아닌 워크로드에서는 무동작이며 "+
-			"플러그인은 그것을 알 수 없다", *fastTeardownDir)
+		log.Printf("[main] 빠른 종료 주입 활성(기본 켜짐, 내부 시험): dir=%s "+
+			"(PYTHONPATH + BLESS_FAST_TEARDOWN=1). ⚠️ 파이썬이 아닌 워크로드에서는 "+
+			"무동작이며 플러그인은 그것을 알 수 없다", *fastTeardownDir)
+	} else {
+		log.Printf("[main] 빠른 종료 주입 꺼짐 (KRAKEN_FAST_TEARDOWN=%q dir=%q)",
+			os.Getenv("KRAKEN_FAST_TEARDOWN"), *fastTeardownDir)
 	}
 
 	// ── dry-run: 노출·Allocate 매핑만 출력하고 종료 ───────────────────────────
@@ -322,6 +350,13 @@ func main() {
 	// 호스트에 노출된다. lsuMode(GPU libbless 경로)에서만 의미.
 	var blessWirer *blessFeederWirer
 	if *lsuMode && *blessSockDir != "" {
+		// [내부 시험 5-A] 재기동 시 할당 복원 — 와이어러 시작 **전에** 해야
+		// 첫 스캔부터 라이브 소켓이 stale 로 배제되지 않는다. 이것 없이는
+		// 롤아웃마다 기존 armed 파드의 시간축 공급이 끊긴다(plugin.go 주석).
+		if n := plugin.RestoreAllocations(kubeletCheckpointPath, *resourceName,
+			*blessSockDir); n > 0 {
+			log.Printf("[main] 재기동 할당 복원: %d건 (checkpoint → feeder 재배선 대상)", n)
+		}
 		blessWirer = newBlessFeederWirer(*blessSockDir, ctrl, plugin.RequestedUnits, gpus[0].LSU)
 		blessWirer.Start()
 	}

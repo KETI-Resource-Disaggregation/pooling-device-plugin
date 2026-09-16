@@ -60,7 +60,7 @@
   }
  },
  "default_lsu": 50,
- "overcommit_factor": 1.0,
+ "overcommit_factor": 1.35,
  "_overcommit_note": "내부 시험: 광고 LSU=물리 LSU×factor. 컴퓨트 pct÷물리, 메모리 quota÷광고. 1.0=오버커밋 없음.",
  "_pending_devices": {
   "NVIDIA A100": {

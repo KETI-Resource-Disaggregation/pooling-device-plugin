@@ -85,6 +85,11 @@ type PodWatcher struct {
 	classOwner map[string]string
 	classMu      sync.Mutex
 
+	// [내부 시험 3부] SliceCreated 발행 여부 (podUID 기준). 로컬 중복 방지용 —
+	//   플러그인 재기동으로 이 맵이 비어도 이벤트의 결정적 이름
+	//   (kraken-slice-created-<podUID>)이 API 409 로 걸러 멱등이다.
+	sliceCreatedSent map[string]bool
+
 	// podToDevices maps podUID → set of deviceIDs allocated to that pod
 	podToDevices   map[string][]string
 	podToDevicesMu sync.Mutex
@@ -124,6 +129,7 @@ func NewPodWatcher(resourceName string, ctrl *ControllerClient, kubeconfig strin
 		classPending:  make(map[string]string),
 		podrefPending: make(map[string]string),
 		classOwner:    make(map[string]string),
+		sliceCreatedSent: make(map[string]bool),
 		podToNpuSlots: make(map[string][]string),
 		podToNpuRes:   make(map[string]string),
 		npuCleanups:   make(map[string]func(string)),
@@ -318,12 +324,51 @@ func (w *PodWatcher) retryPendingClasses() {
 		w.classMu.Lock()
 		delete(w.podrefPending, uid)
 		w.classMu.Unlock()
+		// [내부 시험 3부] 대기열 경유로 매핑이 선 경우도 같은 지점 — ref 는
+		// "<ns>/<name>/<container>" (writePodRefForPod 가 만든 형식).
+		if parts := strings.SplitN(ref, "/", 3); len(parts) == 3 {
+			w.emitSliceEvent("SliceCreated", parts[0], parts[1], uid, devs)
+		}
 	}
 }
 
 // SetBlessSockDir wires the plugin's socket dir so the watcher can pre-write
 // the workload class file. [내부 시험 R-1]
 func (w *PodWatcher) SetBlessSockDir(dir string) { w.blessSockDir = dir }
+
+// emitSliceEvent posts SliceCreated/SliceDestroyed through the controller's
+// mode_event route (내부 시험 3부 — A-4: involvedObject=Pod). 발행은 비동기이고
+// 실패는 로그만 남긴다 — Allocate·해제 흐름을 막지 않는다.
+//   created 는 podUID 로컬 중복 방지 + 서버 쪽 결정적 이름(409)의 이중 방어,
+//   destroyed 는 deregisterForPod 가 파드당 1회만 도달하므로(매핑 삭제 후 조기
+//   반환) 결정적 이름만으로 충분하다.
+func (w *PodWatcher) emitSliceEvent(kind, ns, name, uid string, devs []string) {
+	if w.controller == nil {
+		return
+	}
+	if kind == "SliceCreated" {
+		w.classMu.Lock()
+		if w.sliceCreatedSent[uid] {
+			w.classMu.Unlock()
+			return
+		}
+		w.sliceCreatedSent[uid] = true
+		w.classMu.Unlock()
+	} else {
+		w.classMu.Lock()
+		delete(w.sliceCreatedSent, uid) // 맵 크기 유계 유지
+		w.classMu.Unlock()
+	}
+	tenant := strings.Join(devs, ",")
+	detail := fmt.Sprintf("devices=%d", len(devs))
+	go func() {
+		if err := w.controller.SliceEvent(kind, tenant, ns, name, uid, detail); err != nil {
+			log.Printf("[watcher][경고] %s 발행 실패 pod=%s/%s: %v — "+
+				"제어·해제에는 영향 없음 (T-5: 조용히 넘기지 않음)",
+				kind, ns, name, err)
+		}
+	}()
+}
 
 // writeClassForPod pre-writes <sockDir>/<devID>/class from the pod's
 // KRAKEN_WORKLOAD_CLASS env. [내부 시험 R-1]
@@ -408,6 +453,9 @@ func (w *PodWatcher) writePodRefForPod(pod *corev1.Pod) {
 	for _, devID := range devs {
 		w.writePodRefFile(devID, ref)
 	}
+	// [내부 시험 3부] 파드↔디바이스 매핑이 선 시점 = 슬라이스가 파드에 귀속된 시점.
+	//   Allocate 자체에는 파드 정체가 없어(디바이스 플러그인 API 한계) 여기서 낸다.
+	w.emitSliceEvent("SliceCreated", pod.Namespace, pod.Name, uid, devs)
 }
 
 // writePodRefFile writes one <sockDir>/<devID>/podref. [내부 시험 4-B]
@@ -659,6 +707,11 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 				pod.Name, deviceID, err)
 		}
 	}
+
+	// [내부 시험 3부] 슬라이스 소멸 이벤트 — 파드 종료·점유 해제 시점.
+	//   deregisterForPod 는 매핑 삭제 후 재진입 시 조기 반환하므로 파드당 1회다.
+	//   (재조정 루프의 고아 회수는 파드 정체가 없어 이벤트를 내지 않는다 — report 기록)
+	w.emitSliceEvent("SliceDestroyed", pod.Namespace, pod.Name, string(pod.UID), devices)
 }
 
 // LivePodUIDs lists non-terminated pods on this node (내부 시험 — 복원 필터).

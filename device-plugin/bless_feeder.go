@@ -41,6 +41,13 @@ import (
 //   ★폴링 주기를 줄이는 방식은 택하지 않았다 — 부하만 늘고 경합 자체는 남는다.
 const classGraceTicks = 5
 
+// [내부 시험 2-C] 관측 진동 방지 — 내부 시험 재분배의 값을 그대로 재사용한다.
+//   obsHoldTicks 5  = KRAKEN_REDIST_HOLD 기본값(연속 확인 횟수)
+//   obsDwellTicks 10 = KRAKEN_REDIST_DWELL 기본값(전환 후 최소 유지 구간)
+//   ★새 상수를 만들지 않는다. 두 값 모두 내부 시험 에서 진동 없이 수렴한 실적이 있다.
+const obsHoldTicks = 5
+const obsDwellTicks = 10
+
 type blessFeederWirer struct {
 	sockDir string
 	ctrl    *ControllerClient
@@ -60,6 +67,18 @@ type blessFeederWirer struct {
 	//   class 를 아예 선언하지 않는 파드(시간 축 등)가 12초 보류 → 경고 → 재보류를
 	//   무한 반복해 relaxed 판정이 대부분의 틱에서 내려지지 않았다(실측 로그).
 	classGaveUp map[string]bool
+	// [내부 시험 2-C] 관측 진동 방지 — ★새 상수를 만들지 않고 내부 시험 재분배의
+	//   3겹(HOLD 5 · DWELL 10)을 그대로 재사용한다. 창(25 tick)은 스캐너가 이미
+	//   게이트(3.0s)로 대신하므로 옮기지 않는다.
+	//   obsSeen  : devID → (마지막으로 본 관측값, 연속 관측 횟수)
+	//   lastSwitch: devID → 마지막 모드 전환 시각(틱). DWELL 이내면 바꾸지 않는다.
+	obsSeen    map[string]string
+	obsHold    map[string]int
+	lastSwitch map[string]int64
+	tick       int64
+	// [내부 시험 2-D / T-7] 관측 class 기록 자리에 선언 class 와 같은 위생을 옮긴다.
+	//   effReason: devID → 마지막 유효 class 사유(이벤트 중복 발행 억제)
+	effReason map[string]string
 	// [내부 시험] devID → 등록에 쓴 소켓 경로. 경로가 바뀌면 재등록한다.
 	//   ★근본 원인(실측): devID 는 재사용되고 종료된 파드의 bless-*.sock 파일이 디렉터리에
 	//     남는다. Allocate 직후(새 파드의 libbless 가 아직 소켓을 만들기 전) 스캔이 돌면
@@ -67,6 +86,74 @@ type blessFeederWirer struct {
 	//     time_stats 명령이 영원히 허공으로 가고 charged 가 0 에 머문다
 	//     → occupancy 한쪽이 0 → 시간 축 "비=0" (내부 시험 미규명 현상의 정체).
 	registeredSock map[string]string
+}
+
+// ── [내부 시험 2부] Deep Scanner 관측 분류 연결 ────────────────────────────────
+//
+// ★기본 꺼짐. KRAKEN_SCANNER_LINK=1 로 켠다. 꺼지면 obs_class 를 읽지 않으므로
+//   기존 동작과 한 비트도 다르지 않다.
+//
+// 관측 class 는 controller/scanner/scan_loop.py 가 <sockDir>/<devID>/obs_class 에
+// 쓴다. 그 파일은 **표본 충분성 게이트**(경과 3.0s AND 커널 180개, 내부 시험 1-A 유도)를
+// 통과한 뒤에만 생긴다 — 통과 전에는 파일이 없고, 없으면 선언만 본다.
+var scannerLink = os.Getenv("KRAKEN_SCANNER_LINK") == "1"
+
+// readObsClass reads the scanner's observed classification.
+// 미생성/미지원 값 = "" → 선언 경로 그대로.
+func readObsClass(dir string) string {
+	if !scannerLink {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "obs_class"))
+	if err != nil {
+		return ""
+	}
+	c := strings.TrimSpace(string(b))
+	switch c {
+	case "COMPUTE_BOUND", "MEMORY_BOUND", "MIXED":
+		return c
+	}
+	return "" // UNKNOWN 포함 — 근거 없음으로 취급
+}
+
+// effectiveClass merges declaration and observation (내부 시험 설계 전제 3).
+//
+// ★관측은 **안전한 방향으로만** 선언을 뒤집는다. 게이트를 떼는 쪽이 위험 방향이다 —
+//   연산 집약 작업을 풀어주면 독차지해 옆 작업의 계약 몫이 깨진다(내부 시험 게이트없음
+//   유지율 0.477). 잘못 거는 것은 이득만 잃는다(대칭 0.359 vs 배치측만 0.438).
+//
+//   선언 memory + 관측 COMPUTE_BOUND → 중립("")으로 후퇴 = 그 테넌트는 arm 된다
+//   선언 compute + 관측 무엇이든     → 유지 (떼지 않는다). 불일치면 사유만 남긴다
+//   미선언       + 관측              → 2-A 판정표대로
+//
+// 반환: (유효 class, 사유). 사유는 로그·이벤트에 실린다.
+func effectiveClass(decl, obs string) (string, string) {
+	if obs == "" {
+		return decl, "선언" // 게이트 통과 전 = 지금과 같음
+	}
+	// 2-A 판정표: 풀어줄 후보 칸 — 근거는 내부 시험 prefill×decode(관측 COMPUTE×MIXED)
+	//   0.72 → 1.09. ★그 근거는 하네스 워크로드에 한정된다(내부 시험 1-D).
+	obsVictim := obs == "MEMORY_BOUND" || obs == "MIXED"
+	switch decl {
+	case "memory":
+		if obs == "COMPUTE_BOUND" {
+			return "", "불일치-후퇴" // 안전 방향: victim 자격 박탈 → 대칭
+		}
+		return decl, "선언-일치"
+	case "compute":
+		if obsVictim {
+			return decl, "불일치-유지" // 떼지 않는다(전제 3). 이벤트만
+		}
+		return decl, "선언-일치"
+	default: // 미선언
+		if obsVictim {
+			return "memory", "관측"
+		}
+		if obs == "COMPUTE_BOUND" {
+			return "compute", "관측"
+		}
+		return "", "관측-근거없음"
+	}
 }
 
 // relaxedDecision computes per-tenant arm state by the pair-wise rule
@@ -106,6 +193,10 @@ func newBlessFeederWirer(sockDir string, ctrl *ControllerClient,
 		classWait:  make(map[string]int),
 		classGaveUp: make(map[string]bool),
 		registeredSock: make(map[string]string),
+		obsSeen:    make(map[string]string),
+		obsHold:    make(map[string]int),
+		lastSwitch: make(map[string]int64),
+		effReason:  make(map[string]string),
 	}
 }
 
@@ -115,6 +206,7 @@ type scanned struct {
 	sock  string
 	units int
 	class string
+	obs   string // [내부 시험] 스캐너 관측 분류 (게이트 통과 후에만 채워진다)
 }
 
 // readClass reads the declared workload class file (libbless BLESS_CLASS_LOG).
@@ -158,7 +250,8 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 		// 워크로드(실 추론 등)를 놓쳐 무게이트가 됐다. 소켓 파일 아무거나 매칭.
 		if sock := findBlessSock(filepath.Join(w.sockDir, devID)); sock != "" {
 			out[devID] = scanned{sock: sock, units: u,
-				class: readClass(filepath.Join(w.sockDir, devID))}
+				class: readClass(filepath.Join(w.sockDir, devID)),
+				obs:   readObsClass(filepath.Join(w.sockDir, devID))}
 		}
 	}
 	return out
@@ -269,9 +362,36 @@ func (w *blessFeederWirer) reconcile() {
 	//   대기 상한 = 폴링 주기 × classGraceTicks. libbless init 은 CUDA 컨텍스트 생성
 	//   직후 쓰므로 모델 로드가 긴 워크로드까지 감안해 5틱(≈30s)으로 잡는다.
 	classes := make(map[string]string, len(live))
+	reasons := make(map[string]string, len(live))
 	pendingClass := 0
+	w.tick++
 	for devID, s := range live {
-		classes[devID] = s.class
+		// [내부 시험 2-C] 관측이 obsHoldTicks 연속으로 같아야 채택한다.
+		obs := s.obs
+		if obs != "" {
+			if w.obsSeen[devID] == obs {
+				w.obsHold[devID]++
+			} else {
+				w.obsSeen[devID] = obs
+				w.obsHold[devID] = 1
+			}
+			if w.obsHold[devID] < obsHoldTicks {
+				obs = "" // 아직 안정 미확인 — 선언만 본다
+			}
+		} else {
+			delete(w.obsSeen, devID)
+			delete(w.obsHold, devID)
+		}
+		eff, why := effectiveClass(s.class, obs)
+		classes[devID] = eff
+		reasons[devID] = why
+		if scannerLink && w.effReason[devID] != why {
+			w.effReason[devID] = why
+			if why != "선언" && why != "선언-일치" {
+				log.Printf("[bless-feeder][내부 시험] %s 유효class=%q 사유=%s "+
+					"(선언=%q 관측=%q)", devID, eff, why, s.class, s.obs)
+			}
+		}
 		if s.class == "" {
 			if !w.classGaveUp[devID] { // 유예를 이미 소진했으면 다시 붙들지 않는다
 				pendingClass++
@@ -319,6 +439,13 @@ func (w *blessFeederWirer) reconcile() {
 		if cur, ok := w.armed[devID]; ok && cur == arm {
 			continue // 상태 동일 — 재호출 생략
 		}
+		// [내부 시험 2-C] DWELL — 전환 직후 재전환을 막는다. ★첫 배치는 막지 않는다
+		//   (아직 arm 상태가 없으면 게이트가 아예 안 걸린다 = 시간 축 사망).
+		if _, decided := w.armed[devID]; decided && scannerLink {
+			if last, ok := w.lastSwitch[devID]; ok && w.tick-last < obsDwellTicks {
+				continue
+			}
+		}
 		var err error
 		if arm {
 			err = w.ctrl.FeederArm(devID)
@@ -329,9 +456,24 @@ func (w *blessFeederWirer) reconcile() {
 			log.Printf("[bless-feeder] arm/release 실패 %s: %v", devID, err)
 			continue
 		}
+		_, wasDecided := w.armed[devID]
 		w.armed[devID] = arm
-		log.Printf("[bless-feeder] 쌍판정: %s → %s (class=%q)", devID,
-			map[bool]string{true: "arm(gate)", false: "release(victim)"}[arm], classes[devID])
+		w.lastSwitch[devID] = w.tick
+		mode := map[bool]string{true: "strict", false: "relaxed"}[arm]
+		log.Printf("[bless-feeder] 쌍판정: %s → %s (class=%q 사유=%s)", devID,
+			map[bool]string{true: "arm(gate)", false: "release(victim)"}[arm],
+			classes[devID], reasons[devID])
+		// [내부 시험 2-B 5] 전환마다 사유를 실은 이벤트. ★③ 에 이벤트를 처음 붙이는 것이다
+		//   (0-A: 지금까지 ControlModeSwitched 는 ④ 의 단계 전환에만 있었다).
+		//   첫 배치는 전환이 아니므로 발행하지 않는다.
+		if wasDecided && w.ctrl != nil {
+			if err := w.ctrl.ModeEvent(devID, mode, reasons[devID],
+				classes[devID]); err != nil {
+				// [T-5] 조용한 실패 금지 — 제어는 계속하되 사실을 남긴다
+				log.Printf("[bless-feeder][경고] 모드 이벤트 발행 실패 %s: %v "+
+					"(제어는 적용됨, 기록만 누락)", devID, err)
+			}
+		}
 	}
 	// 3) 사라진 소켓 해제 (파드 종료 = stale 방지)
 	w.reconcileVanished(live)
@@ -350,6 +492,18 @@ func (w *blessFeederWirer) reconcileVanished(live map[string]scanned) {
 			delete(w.classWait, devID)
 			delete(w.classGaveUp, devID) // devID 재사용 대비 초기화
 			delete(w.registeredSock, devID)
+			// [내부 시험 2-D / T-7] 관측 상태도 같은 자리에서 지운다.
+			//   ★내부 시험 §5-4 에서 선언 class·podref 를 지우지 않아 devID 재사용 시
+			//     앞 파드의 값이 남아 사고가 났다. 같은 실수를 옮기지 않는다.
+			delete(w.obsSeen, devID)
+			delete(w.obsHold, devID)
+			delete(w.lastSwitch, devID)
+			delete(w.effReason, devID)
+			// 디스크의 관측 산출물도 지운다 — 다음 파드가 앞 파드의 분류를 물려받지
+			// 않게 한다(파일이 남으면 게이트 통과 전인데 통과한 것처럼 보인다).
+			for _, f := range []string{"obs_class", "obs_meta.json"} {
+				_ = os.Remove(filepath.Join(w.sockDir, devID, f))
+			}
 			log.Printf("[bless-feeder] 자동 해제(소켓 소멸): %s", devID)
 		}
 	}

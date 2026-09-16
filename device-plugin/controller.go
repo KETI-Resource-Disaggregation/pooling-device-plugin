@@ -225,7 +225,29 @@ func (c *ControllerClient) BoosterDeregister(tenant string) error {
 }
 
 // FeederRatios updates target ratios (재분배 정책 B — opt-in).
+// ModeEvent reports a ③ mode transition so the controller can emit a K8s Event
+// (내부 시험 2-B 5). 발행 실패는 에러로 올라가고 호출자가 경고를 남긴다 — 제어 자체는
+// 이미 적용된 뒤다.
+func (c *ControllerClient) ModeEvent(tenant, mode, reason, class string) error {
+	return c.feederPost("/feeder/mode_event", map[string]interface{}{
+		"tenant": tenant, "mode": mode, "reason": reason, "class": class})
+}
+
+// SliceEvent emits SliceCreated/SliceDestroyed via the same mode_event route
+// (내부 시험 3부 — 새 발행 경로를 만들지 않는다). reasonKind 는 컨트롤러 쪽
+// 화이트리스트로 검증된다. 발행 실패는 에러로 올라가고 호출자는 로그만 남긴다 —
+// Allocate·해제를 막지 않는다.
+func (c *ControllerClient) SliceEvent(reasonKind, tenant, podNS, podName, podUID, detail string) error {
+	return c.feederPost("/feeder/mode_event", map[string]interface{}{
+		"reason_kind": reasonKind, "tenant": tenant,
+		"pod": podName, "pod_ns": podNS, "pod_uid": podUID, "detail": detail})
+}
+
 func (c *ControllerClient) FeederRatios(ratios map[string]float64, reason string) error {
+	// [내부 시험] lease_s=0 = 무기한 opt-out. 이 클라이언트의 유일한 호출자는
+	// npu_model 정책 B(이탈 재정규화)로, 재설정 자체가 **새 계약**이라 만료
+	// 복귀 대상이 아니다. feeder 기본 임대(3s)가 걸리면 재정규화가 3초 뒤
+	// 옛 계약으로 되돌아가 정책 B 가 무력화된다.
 	return c.feederPost("/feeder/ratios", map[string]interface{}{
-		"ratios": ratios, "reason": reason})
+		"ratios": ratios, "reason": reason, "lease_s": 0})
 }
