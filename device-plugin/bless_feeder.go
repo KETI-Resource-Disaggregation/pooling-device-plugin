@@ -186,7 +186,7 @@ func newBlessFeederWirer(sockDir string, ctrl *ControllerClient,
 		ctrl:       ctrl,
 		units:      units,
 		physLSU:    physLSU,
-		interval:   2 * time.Second,
+		interval:   feederScanInterval,
 		stopCh:     make(chan struct{}),
 		registered: make(map[string]int),
 		armed:      make(map[string]bool),
@@ -242,6 +242,9 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 			u, live = w.units(devID)
 		}
 		if !live || u <= 0 {
+			// [내부 시험 4부] 할당 해제된 devID 의 잔재 소켓 회수 — 여기가 실제
+			// 잔재가 쌓이는 자리다(파드 종료 → units 0 → 스캔 제외 → 파일 잔존).
+			reapDeadSocks(filepath.Join(w.sockDir, devID))
 			continue
 		}
 		// ★내부 시험: bless-*.sock glob. libbless 소켓명은 컨테이너 PID(getpid())로
@@ -286,8 +289,49 @@ func sockAlive(path string) bool {
 	return err == nil // 리스너 없으면 ECONNREFUSED
 }
 
+// staleSockGrace: 죽은 소켓 파일을 지우기 전 유예. classGraceTicks(5틱 — libbless
+// init 이 소켓을 만들고 class 를 쓰기까지의 시간 규모, 내부 시험)와 같은 근거를 재사용
+// 한다 — bind 직후 판정 흔들림(TOCTOU)을 mtime 유예로 배제한다.
+const staleSockGraceTicks = classGraceTicks
+
+// feederScanInterval: 스캔 폴링 주기 — wirer.interval 과 잔재 소켓 유예 계산이
+// 같은 값을 쓰도록 상수로 뽑았다(내부 시험 4부).
+const feederScanInterval = 2 * time.Second
+
+// reapDeadSocks removes dead bless-*.sock files in dir.
+//
+// [내부 시험 4부] 죽은 잔재 소켓은 **파일도 지운다** — 내부 시험(16개)·151(119개)·
+// 152(24개)를 손으로 지웠던 회수 경로의 자동화. 할당 중(findBlessSock 경유)과
+// **할당 해제 후(scan 의 units<=0 경로 — 실제 잔재가 쌓이는 자리)** 둘 다 돈다.
+// 안전 논거:
+//   · 삭제 대상 = sockAlive false(리스너 없음 확정) **그리고** mtime 이
+//     staleSockGrace 이전. 새 파드의 소켓은 bind 가 파일을 만들므로 살아 있고
+//     (sockAlive true), devID 재사용이어도 새 파드는 자기 pid 이름으로 새 파일을
+//     만든다(내부 시험) — 같은 파일을 지울 일이 없다. 같은 pid 재사용으로 파일명이
+//     겹치는 극단 경우도 그 파일이 살아 있으면 안 지워짐.
+//   · mtime 유예: bind 직후 잠깐 dial 이 흔들려도(이론상) 갓 만든 파일은 안 지운다.
+func reapDeadSocks(dir string) {
+	matches, _ := filepath.Glob(filepath.Join(dir, "bless-*.sock"))
+	graceAgo := time.Now().Add(-time.Duration(staleSockGraceTicks) * feederScanInterval)
+	for _, p := range matches {
+		fi, err := os.Stat(p)
+		if err != nil || fi.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		if !sockAlive(p) && fi.ModTime().Before(graceAgo) {
+			if rmErr := os.Remove(p); rmErr == nil {
+				log.Printf("[bless-feeder][내부 시험] 잔재 소켓 회수: %s (리스너 없음·유예 %d틱 경과)",
+					p, staleSockGraceTicks)
+			} else {
+				log.Printf("[bless-feeder][경고] 잔재 소켓 삭제 실패 %s: %v", p, rmErr)
+			}
+		}
+	}
+}
+
 // findBlessSock returns the newest **live** bless-*.sock in dir, or "".
 func findBlessSock(dir string) string {
+	reapDeadSocks(dir)
 	matches, _ := filepath.Glob(filepath.Join(dir, "bless-*.sock"))
 	var best string
 	var bestT int64

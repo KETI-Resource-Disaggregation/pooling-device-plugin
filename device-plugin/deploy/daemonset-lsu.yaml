@@ -57,7 +57,7 @@ spec:
       containers:
         # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
         - name: plugin
-          image: kraken-device-plugin:exp145
+          image: kraken-device-plugin:exp153
           imagePullPolicy: IfNotPresent
           args:
             - --lsu
@@ -139,7 +139,7 @@ spec:
 
         # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
         - name: controller
-          image: kraken-device-plugin:exp145
+          image: kraken-device-plugin:exp153
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-controller.sh"]
           env:
@@ -180,6 +180,44 @@ spec:
               mountPath: /etc/kraken
               readOnly: true
 
+        # ── ③ feedback (④ 간섭 제어 상주 — 내부 시험 4-A) ────────────────────
+        #   기본 = 관측 전용(KRAKEN_FEEDBACK=0): 판정·/healthz(:18081)·유지율
+        #   보고만 하고 actuate 하지 않는다. 6부 판정 — G1(내부 시험 재현)이 현
+        #   배율 1.35(Σ최대 1.348)에서 성립하지 않아 개입 활성의 근거가 없다.
+        #   개입은 KRAKEN_FEEDBACK=1 로 opt-in(k=1.7, 내부 시험 유래).
+        #   죽거나 재기동해도 안전: 몫 적용은 임대(내부 시험)라 3초 내 계약 복귀,
+        #   재기동은 기준선을 새로 잡는다(G4 실측 2.57s·BASE_LOCK 신규).
+        - name: feedback
+          image: kraken-device-plugin:exp153
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/kraken/entrypoint-feedback.sh"]
+          env:
+            - name: KRAKEN_FEEDBACK
+              value: "0"
+          volumeMounts:
+            - name: kraken-state
+              mountPath: /var/lib/kraken
+            - name: kraken-sync
+              mountPath: /var/lib/kraken-sync
+
+        # ── ④' advertiser (원격 풀 광고·리스·회수 — 내부 시험 2부 상주) ──────
+        #   CR 대기 루프: RemotePool CR 이 없으면 기다리고(부하: API 직호출로
+        #   kubectl 26% → 측정치 report), 생기면 광고·리스·회수를 돈다.
+        #   "CR 만 올리면 붙는다" — 수동 기동(내부 시험 S1) 제거.
+        #   KRAKEN_ADVERTISER=0 이면 대기만 하고 아무 것도 안 한다(스위치).
+        - name: advertiser
+          image: kraken-device-plugin:exp153
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/kraken/entrypoint-advertiser.sh"]
+          env:
+            - name: KRAKEN_ADVERTISER
+              value: "1"
+            - name: LOG
+              value: /var/lib/kraken/lease.log
+          volumeMounts:
+            - name: kraken-state
+              mountPath: /var/lib/kraken
+
       volumes:
         - name: device-plugin
           hostPath:
@@ -194,6 +232,11 @@ spec:
         - name: kraken-state
           hostPath:
             path: /var/lib/kraken
+            type: DirectoryOrCreate
+        # [내부 시험] ④ 상주의 obs 신호 디렉터리(하네스 워커가 쓴다)
+        - name: kraken-sync
+          hostPath:
+            path: /var/lib/kraken-sync
             type: DirectoryOrCreate
         - name: nvidia-smi
           hostPath:
@@ -257,9 +300,7 @@ kind: ClusterRole
 metadata:
   name: kraken-device-plugin-lsu
 rules:
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+  # (pods 규칙은 아래 내부 시험 블록에 delete 포함으로 통합)
   # [내부 시험 1-B] libbless 는 통계를 feed.log 와 stderr 두 곳에 낸다. stderr 에만
   #   있는 값(mem/ctx/queue/syscall/sm)은 컨테이너 안이라 지금까지 못 읽었다(내부 시험).
   #   컨테이너 런타임이 stderr 을 잡으므로 **K8s 로그 API로 읽으면 libbless 를
@@ -280,9 +321,21 @@ rules:
     verbs: ["create"]
   # [내부 시험 2부] /metrics 의 원격 풀 계열(kraken_remote_*) — controller 가
   #   RemotePool CR 을 SA 토큰으로 읽는다(스텁은 호스트 kubectl 이었음). 읽기 전용.
+  # [내부 시험 2부] advertiser 사이드카 — status 갱신까지 필요해 patch 추가.
   - apiGroups: ["keti.re.kr"]
     resources: ["remotepools"]
-    verbs: ["get", "list"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: ["keti.re.kr"]
+    resources: ["remotepools/status"]
+    verbs: ["patch"]
+  # [내부 시험 2부] advertiser 의 remote-lsu 광고(노드 status 확장 자원)와
+  #   회수 유예 초과 시 lease 파드 강제 드레인.
+  - apiGroups: [""]
+    resources: ["nodes/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "delete"]
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1

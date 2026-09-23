@@ -49,8 +49,11 @@ COPY controller/                            /opt/kraken/controller/
 COPY profiler/                              /opt/kraken/profiler/
 COPY shm/                                   /opt/kraken/shm/
 COPY runtime/npu_proxy/                     /opt/kraken/npu_proxy/
+# [내부 시험 2부] 원격 풀 advertiser — CR 대기 루프 상주(사이드카).
+#   내부 시험 까지 호스트 수동 기동이었다("CR만 올리면 붙는다" 불성립).
+COPY remote_pool/                           /opt/kraken/remote_pool/
 COPY lsu/catalog.json                       /opt/kraken/catalog.json
-COPY device-plugin/image/entrypoint-plugin.sh device-plugin/image/entrypoint-controller.sh /opt/kraken/
+COPY device-plugin/image/entrypoint-plugin.sh device-plugin/image/entrypoint-controller.sh device-plugin/image/entrypoint-feedback.sh device-plugin/image/entrypoint-advertiser.sh /opt/kraken/
 RUN chmod +x /opt/kraken/kraken-device-plugin /opt/kraken/entrypoint-*.sh
 # [내부 시험 2부] 컨트롤러(파이썬)도 같은 문제를 갖는다 — 바이너리가 아니라 파일이라
 #   ldflags 를 못 쓴다. 이미지에 스탬프 파일을 굽고 엔트리포인트가 찍는다.
