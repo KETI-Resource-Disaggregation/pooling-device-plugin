@@ -32,8 +32,11 @@ import (
 	"time"
 )
 
-// smiPSLine: "| 1940701 | npu1:[0, 3] | /path/cmd |"
-var smiPSLine = regexp.MustCompile(`\|\s*(\d+)\s*\|\s*npu(\d+):\[\s*(\d+)\s*,\s*(\d+)\s*\]\s*\|`)
+// smiPSLine: 범위 "| 1940701 | npu1:[0, 3] | cmd |" 와 **단일** "| 3072969 | npu0:0 | cmd |"
+//   둘 다 매치한다. ★내부 시험 1부(A 음성 대조)에서 실측: 구 정규식은 범위 형식만 잡아
+//   단일 PE 외부 점유가 광고에 **반영되지 않았다**(1PE 점유 중에도 8/8 광고 — 그 PE 를
+//   내주면 충돌). 시험이 검사 결함이 아니라 광고 계층 결함을 잡은 사례.
+var smiPSLine = regexp.MustCompile(`\|\s*(\d+)\s*\|\s*npu(\d+):(?:\[\s*(\d+)\s*,\s*(\d+)\s*\]|(\d+))\s*\|`)
 
 // PEOccupancy 는 한 시점의 PE 점유 상태다.
 type PEOccupancy struct {
@@ -80,8 +83,14 @@ func scanSMIPS(timeout time.Duration) PEOccupancy {
 		}
 		pid := m[1]
 		npuIdx, _ := strconv.Atoi(m[2])
-		lo, _ := strconv.Atoi(m[3])
-		hi, _ := strconv.Atoi(m[4])
+		var lo, hi int
+		if m[5] != "" { // 단일 PE 형식 npuN:K
+			lo, _ = strconv.Atoi(m[5])
+			hi = lo
+		} else { // 범위 형식 npuN:[a, b]
+			lo, _ = strconv.Atoi(m[3])
+			hi, _ = strconv.Atoi(m[4])
+		}
 		for pe := lo; pe <= hi; pe++ {
 			occ.Busy[peKey(npuIdx, pe)] = "smi_ps:pid=" + pid
 		}
