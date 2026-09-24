@@ -1,3 +1,12 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# ⚠️ [내부 시험] 라이브에서 **걷어냄** (2026-09-24) — 이 파일은 기록·재설치용으로 보존.
+#   사유: ① 의존 전수 0 — tools(cert_run/axis/deploy_verify)·하네스·controller 어디도
+#     dcgm 미사용(GPU util 실측은 nvidia-smi 경로 — 내부 시험) ② 도입 목적(per-slice
+#     점유 관측)이 PROF 필드 0 으로 불성립 확정(내부 시험 — device-level 라벨뿐, MPS
+#     per-process 불가) ③ 이 호스트에서 기동 즉시 exit 1(driver 590 조합, 상세 로그
+#     없음)로 24일간 6,816회 재시작 — 소음만 남음.
+#   다시 세우려면: kubectl apply -f 이 파일 (단 기동 실패 원인 규명이 선행).
+# ─────────────────────────────────────────────────────────────────────────────
 # KRAKEN DCGM 메트릭 (내부 시험 — standalone dcgm-exporter). 표준 gpu-operator 전체 대신
 #   dcgm-exporter만 상주: 이중계상·CDI 충돌 위험 없이 device-level DCGM 메트릭(외부 모니터링 계층 A-4).
 #   GPU 접근 = keti.re.kr/lsu:1(CDI 주입, 신뢰) — monitoring이 슬라이스 1 소비.
