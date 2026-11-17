@@ -57,7 +57,7 @@ spec:
       containers:
         # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
         - name: plugin
-          image: kraken-device-plugin:exp158
+          image: kraken-device-plugin:exp177
           imagePullPolicy: IfNotPresent
           args:
             - --lsu
@@ -139,7 +139,7 @@ spec:
 
         # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
         - name: controller
-          image: kraken-device-plugin:exp158
+          image: kraken-device-plugin:exp177
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-controller.sh"]
           env:
@@ -193,7 +193,7 @@ spec:
         #   죽거나 재기동해도 안전: 몫 적용은 임대(내부 시험)라 3초 내 계약 복귀,
         #   재기동은 기준선을 새로 잡는다(G4 실측 2.57s·BASE_LOCK 신규).
         - name: feedback
-          image: kraken-device-plugin:exp158
+          image: kraken-device-plugin:exp177
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-feedback.sh"]
           env:
@@ -211,7 +211,7 @@ spec:
         #   "CR 만 올리면 붙는다" — 수동 기동(내부 시험 S1) 제거.
         #   KRAKEN_ADVERTISER=0 이면 대기만 하고 아무 것도 안 한다(스위치).
         - name: advertiser
-          image: kraken-device-plugin:exp158
+          image: kraken-device-plugin:exp177
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-advertiser.sh"]
           env:
