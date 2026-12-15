@@ -63,16 +63,17 @@ func TestHealthOfSMIFailureKeepsHealthy(t *testing.T) {
 	}}
 	occ := PEOccupancy{Busy: map[string]string{"npu1/pe0": "smi_ps:pid=1"},
 		Err: errFake{}}
-	h := p.healthOf(occ, map[string]bool{})
+	h, _ := p.healthOf(occ, peOwnership{})
 	for id, why := range h {
 		if why != "" {
 			t.Fatalf("smi 실패 시 %s 를 점유로 보면 안 된다: %q", id, why)
 		}
 	}
-	// 그래도 우리 예약은 살아 있어야 한다
-	h2 := p.healthOf(occ, map[string]bool{"keti-rngd1-pe1": true})
-	if h2["keti-rngd1-pe1"] == "" {
-		t.Fatal("smi 실패해도 우리 예약은 반영되어야 한다")
+	// [내부 시험] 구판 단언 「smi 실패해도 우리 예약은 Unhealthy」를 뒤집었다 — 우리 예약 PE 는
+	//   kubelet 이 할당 장치로 따로 기록해 다시 내주지 않는다. Unhealthy 로도 보내면 중복 차감이다.
+	h2, mine := p.healthOf(occ, peOwnership{pending: map[string]bool{"keti-rngd1-pe1": true}})
+	if h2["keti-rngd1-pe1"] != "" || mine["keti-rngd1-pe1"] == "" {
+		t.Fatalf("smi 실패 중에도 우리 예약 PE 는 Healthy · 우리 할당으로 보여야 한다: %q %v", h2["keti-rngd1-pe1"], mine)
 	}
 }
 
@@ -83,12 +84,13 @@ func TestHealthOfBusyAndReserved(t *testing.T) {
 		"keti-rngd1-pe5": {NpuIdx: 1, PEIdx: 5},
 	}}
 	occ := PEOccupancy{Busy: map[string]string{"npu1/pe0": "smi_ps:pid=9"}}
-	h := p.healthOf(occ, map[string]bool{"keti-rngd1-pe4": true})
+	h, _ := p.healthOf(occ, peOwnership{pending: map[string]bool{"keti-rngd1-pe4": true}})
 	if h["keti-rngd1-pe0"] == "" {
 		t.Fatal("외부 점유 PE 는 Unhealthy 여야 한다")
 	}
-	if h["keti-rngd1-pe4"] == "" {
-		t.Fatal("우리 예약 PE 는 Unhealthy 여야 한다")
+	// [내부 시험] 구판 단언 「우리 예약 PE 는 Unhealthy」를 뒤집었다(중복 차감의 원인).
+	if h["keti-rngd1-pe4"] != "" {
+		t.Fatal("우리 예약 PE 는 Healthy 여야 한다(kubelet 이 할당 장치로 따로 뺀다)")
 	}
 	if h["keti-rngd1-pe5"] != "" {
 		t.Fatal("점유·예약 없는 PE 는 Healthy 여야 한다")

@@ -18,14 +18,26 @@ package main
 //
 // 표현 방식: 점유된 PE 를 Unhealthy 로 보내 kubelet 이 allocatable 에서 뺀다
 //   (device-plugin API 의 표준 수단 — 개수를 직접 줄이는 경로는 없다).
+//
+// ★[내부 시험] 중복 카운팅 수정 — **우리 파드에 할당한 PE 는 Healthy 로 둔다.**
+//   kubelet 은 할당한 장치를 따로 기록하고 다시 내주지 않으며, 스케줄러는 파드 요청을
+//   allocatable 에서 뺀다. 그 PE 를 Unhealthy 로도 보내면 같은 파드가 두 번 빠진다
+//   (내부 시험 S4: PE 4~7 이 비었는데 두 번째 4PE 파드 75 s Pending). 그래서
+//     - 예약(Allocate 직후 30 s)은 더 이상 Unhealthy 사유가 아니다
+//     - ps 에 보인 pid 가 그 PE 를 할당받은 우리 파드의 프로세스면 외부 점유로 세지 않는다
+//       (pid → /proc/<pid>/cgroup 의 파드 UID = kubelet 체크포인트의 그 PE 주인)
+//   allocatable 에서 빠지는 것은 외부 점유 PE 뿐이다.
 
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,8 +86,15 @@ func scanSMIPS(timeout time.Duration) PEOccupancy {
 			strings.TrimSpace(errBuf.String()))
 		return occ
 	}
-	out := []byte(buf.String())
-	sc := bufio.NewScanner(strings.NewReader(string(out)))
+	occ.Busy = parseSMIPS(buf.String())
+	return occ
+}
+
+// parseSMIPS 는 `furiosa-smi ps` 표를 PE 별 "smi_ps:pid=<pid>" 로 바꾼다.
+//   [내부 시험] scanSMIPS 에서 떼어냈다 — 단위 시험이 같은 파싱 코드를 지나게.
+func parseSMIPS(out string) map[string]string {
+	busy := map[string]string{}
+	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
 		m := smiPSLine.FindStringSubmatch(sc.Text())
 		if m == nil {
@@ -92,10 +111,18 @@ func scanSMIPS(timeout time.Duration) PEOccupancy {
 			hi, _ = strconv.Atoi(m[4])
 		}
 		for pe := lo; pe <= hi; pe++ {
-			occ.Busy[peKey(npuIdx, pe)] = "smi_ps:pid=" + pid
+			busy[peKey(npuIdx, pe)] = "smi_ps:pid=" + pid
 		}
 	}
-	return occ
+	return busy
+}
+
+// busyPID 는 점유 사유 "smi_ps:pid=<pid>" 에서 pid 를 꺼낸다("" = 없음).
+func busyPID(why string) string {
+	if i := strings.Index(why, "pid="); i >= 0 {
+		return why[i+len("pid="):]
+	}
+	return ""
 }
 
 // reservations 는 우리가 Allocate 로 내준 블록이다. ps 의 공백 구간을 메꾼다.
@@ -136,24 +163,137 @@ func (r *reservations) active() map[string]bool {
 	return out
 }
 
-// healthOf 는 device ID 별 Health 를 계산한다.
+// peOwnership 은 한 주기의 「우리 파드에 할당한 PE」 판단 입력이다. [내부 시험]
+type peOwnership struct {
+	// owner: device ID → 파드 UID. kubelet 체크포인트의 keti.re.kr/npu-pe 항목에서
+	//   주기마다 다시 만든다 — plugin 재시작 뒤에도 그대로 복원되고, kubelet 기록에서
+	//   빠진 파드는 여기서도 빠진다.
+	owner map[string]string
+	// pending: Allocate 로 내줬고 예약 TTL 안인 PE(체크포인트 반영 전 공백을 덮는다).
+	pending map[string]bool
+	// podOf: pid → 파드 UID ("" = 파드 밖 프로세스이거나 알 수 없음).
+	podOf func(pid string) string
+	// ckptErr: 체크포인트를 못 읽었다 — 주인을 모르므로 ps 결과는 모두 외부로 본다
+	//   (우리 파드를 외부로 오인해 가용이 줄어드는 쪽 — 같은 PE 를 남에게 내주는 쪽보다 안전).
+	ckptErr error
+}
+
+// ours 는 그 PE 를 쥔 pid 가 그 PE 를 할당받은 우리 파드의 프로세스인가.
+func (o peOwnership) ours(id, pid string) bool {
+	if pid == "" || o.podOf == nil || o.ckptErr != nil {
+		return false
+	}
+	uid := o.podOf(pid)
+	if uid == "" {
+		return false // 호스트 프로세스 · 알 수 없음 = 외부
+	}
+	if owner, ok := o.owner[id]; ok {
+		return owner == uid // 다른 파드가 쥐었으면 외부(겹침)
+	}
+	// 체크포인트 반영 전(Allocate 직후) — 그 사이 그 PE 를 연 파드 프로세스는 방금 내준 파드다.
+	return o.pending[id]
+}
+
+// healthOf 는 device ID 별 Health 사유("" = Healthy)와, 우리 파드에 할당한 PE(로그용)를 낸다.
+//   ★[내부 시험] 우리 파드에 할당한 PE 는 Healthy — 외부 점유 PE 만 Unhealthy.
+//     예약(Allocate 직후)은 사유가 아니다: kubelet 이 할당 장치를 다시 내주지 않는다.
 //   ★smi 실패 시에는 **아무 것도 Unhealthy 로 만들지 않고 경고만 한다.**
 //     근거: 관측 실패를 '전량 점유' 로 해석하면 노드의 NPU 가 통째로 사라진다.
-//     반대로 '전량 유휴' 로 해석하는 것도 위험하지만, 예약 기록은 여전히 살아 있어
-//     우리 경로의 이중 배치는 막힌다. 어느 쪽이든 **조용히 넘어가지 않는다.**
-func (p *RNGDPlugin) healthOf(occ PEOccupancy, resv map[string]bool) map[string]string {
+//     '전량 유휴' 로 보는 위험은 남는다(외부 점유를 그 주기 동안 못 뺀다) — 그래서
+//     **조용히 넘어가지 않는다**(ListAndWatch 가 경고를 찍는다).
+func (p *RNGDPlugin) healthOf(occ PEOccupancy, own peOwnership) (map[string]string, map[string]string) {
 	h := map[string]string{}
+	mine := map[string]string{}
 	for id, d := range p.devices {
-		switch {
-		case occ.Err == nil && occ.Busy[peKey(d.NpuIdx, d.PEIdx)] != "":
-			h[id] = occ.Busy[peKey(d.NpuIdx, d.PEIdx)]
-		case resv[id]:
-			h[id] = "reserved:우리 Allocate"
-		default:
-			h[id] = ""
+		h[id] = ""
+		if uid, ok := own.owner[id]; ok {
+			mine[id] = "pod=" + uid
+		} else if own.pending[id] {
+			mine[id] = "allocate"
+		}
+		if occ.Err != nil {
+			continue
+		}
+		why := occ.Busy[peKey(d.NpuIdx, d.PEIdx)]
+		if why == "" || own.ours(id, busyPID(why)) {
+			continue
+		}
+		if _, ok := mine[id]; ok {
+			why += "(우리 할당 PE 를 다른 프로세스가 쥠)"
+		}
+		h[id] = why
+	}
+	return h, mine
+}
+
+// readNPUOwners 는 kubelet 체크포인트에서 keti.re.kr/npu-pe 의 device ID → 파드 UID 를 읽는다.
+func readNPUOwners(path string) (map[string]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cp checkpointData
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return nil, fmt.Errorf("체크포인트 파싱 실패: %w", err)
+	}
+	out := map[string]string{}
+	for _, e := range cp.Data.PodDeviceEntries {
+		if e.ResourceName != rngdResourceName {
+			continue
+		}
+		for _, id := range e.allDeviceIDs() {
+			out[id] = e.PodUID
 		}
 	}
-	return h
+	return out, nil
+}
+
+// podUIDInCgroup: 파드 프로세스의 cgroup 경로에 든 파드 UID(systemd 드라이버는 밑줄 표기).
+//   예: .../kubepods-besteffort-pod1a2b3c4d_..._.slice/cri-containerd-<id>.scope
+var podUIDInCgroup = regexp.MustCompile(
+	`pod([0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12})`)
+
+// podUIDOfPID 는 /proc/<pid>/cgroup 에서 파드 UID 를 찾는다(DS hostPID 전제).
+//   시험 도구 check 의 KETI 판정(pid → cgroup → 파드 UID)과 같은 방식.
+func podUIDOfPID(pid string) string {
+	b, err := os.ReadFile("/proc/" + pid + "/cgroup")
+	if err != nil {
+		return ""
+	}
+	return podUIDFromCgroup(string(b))
+}
+
+func podUIDFromCgroup(cg string) string {
+	m := podUIDInCgroup.FindStringSubmatch(cg)
+	if m == nil {
+		return ""
+	}
+	return strings.ReplaceAll(m[1], "_", "-")
+}
+
+// ownership 은 이번 주기의 판단 입력을 만든다 — 체크포인트를 다시 읽고, 바뀌면 로그를 남긴다.
+func (p *RNGDPlugin) ownership() peOwnership {
+	own := peOwnership{pending: p.resv.active(), podOf: p.podOf}
+	owner, err := readNPUOwners(p.ckptPath)
+	if err != nil {
+		own.ckptErr = err
+		rngdWarn("ckpt", fmt.Sprintf("kubelet 체크포인트를 못 읽었다(%v) — 우리 파드를 구분하지 못해 "+
+			"ps 에 보인 점유를 모두 외부로 본다(가용이 실제보다 작을 수 있다)", err))
+		owner = map[string]string{}
+	}
+	own.owner = owner
+	var sig []string
+	for id, uid := range owner {
+		if _, ok := p.devices[id]; ok {
+			sig = append(sig, id+"←"+uid)
+		}
+	}
+	sort.Strings(sig)
+	if cur := strings.Join(sig, ","); cur != p.lastOwners {
+		p.lastOwners = cur
+		log.Printf("[rngd] 우리 할당 기록(체크포인트): %d PE %v", len(sig), sig)
+	}
+	return own
 }
 
 var rngdWarnOnce sync.Map

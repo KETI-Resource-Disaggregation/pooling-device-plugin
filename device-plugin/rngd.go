@@ -169,6 +169,11 @@ type RNGDPlugin struct {
 	occEvery time.Duration
 	lastOcc  PEOccupancy
 	occMu    sync.Mutex
+
+	// [내부 시험] 우리 파드에 할당한 PE 구분 — 체크포인트(주인) · pid → 파드 UID
+	ckptPath   string
+	podOf      func(pid string) string
+	lastOwners string
 }
 
 // NewRNGDPlugin discovers PEs under devRoot (기본 /dev/rngd).
@@ -187,6 +192,8 @@ func NewRNGDPlugin(devRoot string) (*RNGDPlugin, error) {
 		//   짧으면 공백이 뚫리고, 길면 기동 실패한 파드의 예약이 오래 남는다.
 		resv:     newReservations(30 * time.Second),
 		occEvery: rngdOccInterval(),
+		ckptPath: kubeletCheckpointPath,
+		podOf:    podUIDOfPID,
 	}
 	for _, d := range pes {
 		// companion 완비 검증을 기동 시점에 수행 — 결손 상태로 광고하지 않는다.
@@ -325,10 +332,10 @@ func (p *RNGDPlugin) ListAndWatch(
 			if occ.Err != nil {
 				// [내부 시험 T-5] 관측 실패를 조용히 '유휴' 로 넘기지 않는다.
 				rngdWarn("smi_ps", fmt.Sprintf(
-					"%v — 이 주기는 외부 점유를 반영하지 못한다. 우리 예약 기록만 적용된다",
+					"%v — 이 주기는 외부 점유를 반영하지 못한다(노출 값이 실제보다 클 수 있다)",
 					occ.Err))
 			}
-			health := p.healthOf(occ, p.resv.active())
+			health, mine := p.healthOf(occ, p.ownership())
 			r := &pluginapi.ListAndWatchResponse{}
 			var sig []string
 			for id, d := range p.devices {
@@ -356,8 +363,8 @@ func (p *RNGDPlugin) ListAndWatch(
 					n++
 				}
 			}
-			log.Printf("[rngd] 가용 PE 갱신: %d/%d (점유: %v)", n, len(r.Devices),
-				rngdBusySummary(health))
+			log.Printf("[rngd] 가용 PE 갱신: %d/%d (점유: %v · 우리 할당 — Healthy 유지: %v)",
+				n, len(r.Devices), rngdBusySummary(health), rngdBusySummary(mine))
 			if err := stream.Send(r); err != nil {
 				return err
 			}
@@ -494,6 +501,7 @@ func (p *RNGDPlugin) Allocate(
 			})
 		}
 		// [내부 시험 4부] 예약 기록 — 컨테이너가 PE 를 열기 전 공백을 메꾼다.
+		//   [내부 시험] 이제 Unhealthy 사유가 아니라 「우리 할당」 표시다(체크포인트 반영 전).
 		p.resv.add(creq.DevicesIds)
 		log.Printf("[rngd] Allocate: ids=%v → devices=%d개 env=%s (예약 %s)",
 			creq.DevicesIds, len(paths), envs["KETI_NPU_DEVICES"], p.resv.ttl)
