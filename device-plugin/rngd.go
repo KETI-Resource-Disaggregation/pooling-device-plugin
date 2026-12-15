@@ -1,15 +1,15 @@
 package main
 
-// rngd.go — RNGD PE 단위 Device Plugin (내부 시험, 설계: 내부 시험 npu_gate_v2 §D-1).
+// rngd.go — RNGD PE 단위 Device Plugin (설계: npu_gate_v2).
 //
 // 광고: keti.re.kr/npu-pe = PE 단위 device (RNGD 1장 = 8 devices).
 //   리소스명은 keti.re.kr 계보를 따른다 (구 keti.io/npu* 는 Warboy 전제 — 미승계).
-// 정렬 제약 (내부 시험 B-4 실측): fusion 은 정렬 블록 {1,2,4,8} 만 성립한다.
-//   K8s Extended Resource 카운트는 이를 표현하지 못하므로 (내부 시험 Phase 2 3안 비교
+// 정렬 제약: fusion 은 정렬 블록 {1,2,4,8} 만 성립한다.
+//   K8s Extended Resource 카운트는 이를 표현하지 못하므로 (시험 Phase 2 3안 비교
 //   → (iii) 채택) 할당 시점에 강제한다:
 //     - GetPreferredAllocation 이 정렬 블록을 선호 반환 (kubelet 이 통상 존중)
 //     - Allocate 가 수량·정렬을 검증하고 위반 시 명시적 오류 (실행 불가 파드 차단)
-// 부여 세트 (외부 검증 rngd_verify_20260803 phase2 §5.2 실측 — 분할 최소 집합):
+// 부여 세트 (외부 검증 rngd_verify_20260803 phase2 실측 — 분할 최소 집합):
 //   블록 내 PE 노드 + 블록 내 fusion 노드(존재분) + BASE(mgmt,bar0/2/4,dmar,p2pmem)
 //   + DMA ch 16개 전부(ch0..7, ch0r..7r — 부분 마운트는 실행 실패 실측).
 //   격리는 커널이 강제한다: 블록 밖 PE 노드가 없으면 컨테이너가 쓸 수 없다.
@@ -103,7 +103,7 @@ func rngdCompanions(devRoot string, npuIdx int) ([]string, error) {
 }
 
 // rngdBlockFusionNodes returns fusion node paths fully contained in [lo,hi]
-// (존재분만 — 8PE 전체 fusion 노드(pe0-7)는 실기기에 없다, 내부 시험).
+// (존재분만 — 8PE 전체 fusion 노드(pe0-7)는 실기기에 없다, 시험).
 func rngdBlockFusionNodes(devRoot string, npuIdx, lo, hi int) []string {
 	var out []string
 	for a := lo; a < hi; a++ {
@@ -122,7 +122,7 @@ func rngdValidateBlock(ids []string) (int, int, int, error) {
 	k := len(ids)
 	if !rngdAlignedSizes[k] {
 		return 0, 0, 0, fmt.Errorf(
-			"PE 요청 수량 %d 불가 — fusion 정렬 제약상 1/2/4/8 만 허용 (내부 시험 실측)", k)
+			"PE 요청 수량 %d 불가 — fusion 정렬 제약상 1/2/4/8 만 허용", k)
 	}
 	npuIdx := -1
 	pes := make([]int, 0, k)
@@ -164,13 +164,13 @@ type RNGDPlugin struct {
 	stopCh chan struct{}
 	wg     sync.WaitGroup
 
-	// [내부 시험 4부] 가용 PE 동적 노출
+	// 가용 PE 동적 노출
 	resv     *reservations
 	occEvery time.Duration
 	lastOcc  PEOccupancy
 	occMu    sync.Mutex
 
-	// [내부 시험] 우리 파드에 할당한 PE 구분 — 체크포인트(주인) · pid → 파드 UID
+	// 우리 파드에 할당한 PE 구분 — 체크포인트(주인) · pid → 파드 UID
 	ckptPath   string
 	podOf      func(pid string) string
 	lastOwners string
@@ -188,7 +188,7 @@ func NewRNGDPlugin(devRoot string) (*RNGDPlugin, error) {
 		devices:    make(map[string]RNGDDevice),
 		stopCh:     make(chan struct{}),
 		// 예약 TTL — 파드 배치부터 컨테이너가 PE 를 열기까지의 공백을 덮는다.
-		//   실측 로드 시간 6.9~8.4초(내부 시험 2-A/2-B/3-A)의 약 4배를 둔다.
+		//   실측 로드 시간 6.9~8.4초(/2-B/3-A)의 약 4배를 둔다.
 		//   짧으면 공백이 뚫리고, 길면 기동 실패한 파드의 예약이 오래 남는다.
 		resv:     newReservations(30 * time.Second),
 		occEvery: rngdOccInterval(),
@@ -296,8 +296,8 @@ func (p *RNGDPlugin) ListAndWatch(
 	if err := stream.Send(resp); err != nil {
 		return err
 	}
-	// [내부 시험 4부] 점유를 주기적으로 스캔해 가용 PE 만 Healthy 로 광고한다.
-	//   갱신 주기는 환경 변수로 노출한다(기본 5초 — §4 반영 지연 측정 근거).
+	// 점유를 주기적으로 스캔해 가용 PE 만 Healthy 로 광고한다.
+	//   갱신 주기는 환경 변수로 노출한다(기본 5초 — 반영 지연 측정 근거).
 	ticker := time.NewTicker(p.occEvery)
 	defer ticker.Stop()
 	prev := ""
@@ -309,7 +309,7 @@ func (p *RNGDPlugin) ListAndWatch(
 		case <-stream.Context().Done():
 			return nil
 		case <-ticker.C:
-			// ★스캔은 반드시 시한 안에 끝나야 한다. 그래도 못 돌아오는 경우를 대비해
+			// 스캔은 반드시 시한 안에 끝나야 한다. 그래도 못 돌아오는 경우를 대비해
 			//   결과를 채널로 받고, 늦으면 이번 주기를 건너뛴다(루프는 계속 돈다).
 			ch := make(chan PEOccupancy, 1)
 			go func() { ch <- scanSMIPS(4 * time.Second) }()
@@ -330,7 +330,7 @@ func (p *RNGDPlugin) ListAndWatch(
 					nscan, occ.TookMS, len(occ.Busy), occ.Err)
 			}
 			if occ.Err != nil {
-				// [내부 시험 T-5] 관측 실패를 조용히 '유휴' 로 넘기지 않는다.
+				// 관측 실패를 조용히 '유휴' 로 넘기지 않는다.
 				rngdWarn("smi_ps", fmt.Sprintf(
 					"%v — 이 주기는 외부 점유를 반영하지 못한다(노출 값이 실제보다 클 수 있다)",
 					occ.Err))
@@ -400,7 +400,7 @@ func rngdBusySummary(health map[string]string) []string {
 func rngdPreferredBlock(avail []string, k int) ([]string, error) {
 	if !rngdAlignedSizes[k] {
 		return nil, fmt.Errorf(
-			"PE 요청 수량 %d 불가 — 1/2/4/8 만 허용 (fusion 정렬 제약, 내부 시험 실측)", k)
+			"PE 요청 수량 %d 불가 — 1/2/4/8 만 허용 (fusion 정렬 제약, 실측)", k)
 	}
 	byNpu := map[int]map[int]string{}
 	for _, id := range avail {
@@ -473,7 +473,7 @@ func (p *RNGDPlugin) rngdAllocateOne(ids []string) ([]string, map[string]string,
 		rangeStr = fmt.Sprintf("%d-%d", lo, hi)
 	}
 	envs := map[string]string{
-		// furiosa-llm --devices 형식 (외부 검증 §8 권고 운용 — npu:1:0-3)
+		// furiosa-llm --devices 형식 (외부 검증 권고 운용 — npu:1:0-3)
 		"KETI_NPU_DEVICES":  fmt.Sprintf("npu:%d:%s", npuIdx, rangeStr),
 		"KETI_NPU_PE_RANGE": rangeStr,
 		"KETI_NPU_PE_COUNT": fmt.Sprintf("%d", hi-lo+1),
@@ -500,8 +500,8 @@ func (p *RNGDPlugin) Allocate(
 				Permissions:   "rw",
 			})
 		}
-		// [내부 시험 4부] 예약 기록 — 컨테이너가 PE 를 열기 전 공백을 메꾼다.
-		//   [내부 시험] 이제 Unhealthy 사유가 아니라 「우리 할당」 표시다(체크포인트 반영 전).
+		// 예약 기록 — 컨테이너가 PE 를 열기 전 공백을 메꾼다.
+		//   이제 Unhealthy 사유가 아니라 「우리 할당」 표시다(체크포인트 반영 전).
 		p.resv.add(creq.DevicesIds)
 		log.Printf("[rngd] Allocate: ids=%v → devices=%d개 env=%s (예약 %s)",
 			creq.DevicesIds, len(paths), envs["KETI_NPU_DEVICES"], p.resv.ttl)

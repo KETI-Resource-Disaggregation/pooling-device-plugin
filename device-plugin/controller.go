@@ -139,7 +139,7 @@ func (c *ControllerClient) Deregister(tenantIdx int) error {
 
 // ErrTenantNotFound marks a /deregister_by_id 404 — the ID is not a registered
 // tenant. Under LSU mode this is a NORMAL outcome for all but the canonical
-// (first) device ID of an allocation (내부 시험 O-2/watcher 위생).
+// (first) device ID of an allocation (/watcher 위생).
 var ErrTenantNotFound = errors.New("tenant_id not registered (HTTP 404)")
 
 // DeregisterByTenantID calls POST /deregister_by_id with the tenant_id string.
@@ -167,10 +167,10 @@ func (c *ControllerClient) DeregisterByTenantID(tenantID string) error {
 	return nil
 }
 
-// ── feeder 라우트 클라이언트 (내부 시험 — NPU 모델 경로 생명주기 자동화) ────────
+// ── feeder 라우트 클라이언트 (NPU 모델 경로 생명주기 자동화) ────────
 
 // feederPost posts a JSON body to a /feeder/* route. 실패는 호출측이 경고 처리
-// (Allocate 를 막지 않는다 — 내부 시험 제약).
+// (Allocate 를 막지 않는다 — 제약).
 func (c *ControllerClient) feederPost(path string, body map[string]interface{}) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -207,26 +207,26 @@ func (c *ControllerClient) FeederRelease(tenant string) error {
 	return c.feederPost("/feeder/release", map[string]interface{}{"tenant": tenant})
 }
 
-// FeederDeregister removes a tenant from the feeder (내부 시험 신설 라우트).
+// FeederDeregister removes a tenant from the feeder (신설 라우트).
 func (c *ControllerClient) FeederDeregister(tenant string) error {
 	return c.feederPost("/feeder/deregister", map[string]interface{}{"tenant": tenant})
 }
 
-// BoosterRegister registers a tenant with the Turnaround Booster (내부 시험).
+// BoosterRegister registers a tenant with the Turnaround Booster.
 //   alivePath = 생존 신호 glob. pid 는 Allocate 시점에 알 수 없어 0 을 보낸다.
 func (c *ControllerClient) BoosterRegister(tenant, gpu, alivePath string) error {
 	return c.feederPost("/booster/register", map[string]interface{}{
 		"tenant": tenant, "pid": 0, "gpu": gpu, "alive_path": alivePath})
 }
 
-// BoosterDeregister removes a tenant from the Booster (내부 시험 — devID 재사용 오염 방지).
+// BoosterDeregister removes a tenant from the Booster (devID 재사용 오염 방지).
 func (c *ControllerClient) BoosterDeregister(tenant string) error {
 	return c.feederPost("/booster/deregister", map[string]interface{}{"tenant": tenant})
 }
 
 // FeederRatios updates target ratios (재분배 정책 B — opt-in).
 // ModeEvent reports a ③ mode transition so the controller can emit a K8s Event
-// (내부 시험 2-B 5). 발행 실패는 에러로 올라가고 호출자가 경고를 남긴다 — 제어 자체는
+// (5). 발행 실패는 에러로 올라가고 호출자가 경고를 남긴다 — 제어 자체는
 // 이미 적용된 뒤다.
 func (c *ControllerClient) ModeEvent(tenant, mode, reason, class string) error {
 	return c.feederPost("/feeder/mode_event", map[string]interface{}{
@@ -234,7 +234,7 @@ func (c *ControllerClient) ModeEvent(tenant, mode, reason, class string) error {
 }
 
 // SliceEvent emits SliceCreated/SliceDestroyed via the same mode_event route
-// (내부 시험 3부 — 새 발행 경로를 만들지 않는다). reasonKind 는 컨트롤러 쪽
+// (새 발행 경로를 만들지 않는다). reasonKind 는 컨트롤러 쪽
 // 화이트리스트로 검증된다. 발행 실패는 에러로 올라가고 호출자는 로그만 남긴다 —
 // Allocate·해제를 막지 않는다.
 func (c *ControllerClient) SliceEvent(reasonKind, tenant, podNS, podName, podUID, detail string) error {
@@ -244,7 +244,7 @@ func (c *ControllerClient) SliceEvent(reasonKind, tenant, podNS, podName, podUID
 }
 
 func (c *ControllerClient) FeederRatios(ratios map[string]float64, reason string) error {
-	// [내부 시험] lease_s=0 = 무기한 opt-out. 이 클라이언트의 유일한 호출자는
+	// lease_s=0 = 무기한 opt-out. 이 클라이언트의 유일한 호출자는
 	// npu_model 정책 B(이탈 재정규화)로, 재설정 자체가 **새 계약**이라 만료
 	// 복귀 대상이 아니다. feeder 기본 임대(3s)가 걸리면 재정규화가 3초 뒤
 	// 옛 계약으로 되돌아가 정책 B 가 무력화된다.

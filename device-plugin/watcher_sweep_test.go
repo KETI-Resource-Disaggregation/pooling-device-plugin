@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// [내부 시험 4부] 선기록 정리 — 안전장치 두 개가 실제로 작동하는지.
+// 선기록 정리 — 안전장치 두 개가 실제로 작동하는지.
 func TestSweepPrewrites(t *testing.T) {
 	dir := t.TempDir()
 	mk := func(dev, f string, age time.Duration) string {

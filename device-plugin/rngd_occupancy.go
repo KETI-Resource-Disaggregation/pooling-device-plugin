@@ -1,12 +1,12 @@
 package main
 
-// rngd_occupancy.go — [내부 시험 4부] 가용 PE 동적 노출.
+// rngd_occupancy.go — 가용 PE 동적 노출.
 //
 // 문제: ListAndWatch 가 PE 8개를 **고정 광고**한다. 4PE 가 점유 중이어도 8이 노출돼
 //   실제 가용량과 어긋난다. 그 상태로 8PE 를 요청한 파드는 배치는 되지만
-//   컨테이너 안에서 EBUSY 로 죽는다(내부 시험 2-B: 거절까지 5.6초 — 늦게 온다).
+//   컨테이너 안에서 EBUSY 로 죽는다(거절까지 5.6초 — 늦게 온다).
 //
-// ★점유 확인 경로 = `furiosa-smi ps` 를 주 경로로, 우리 Allocate 기록을 보조로 합집합.
+// 점유 확인 경로 = `furiosa-smi ps` 를 주 경로로, 우리 Allocate 기록을 보조로 합집합.
 //   근거:
 //     (ㄱ) `furiosa-smi ps` 만이 **외부 점유**를 본다. 다른 팀이 NPU 를 쓰면 여기 잡힌다.
 //          우리 배정 기록만으로는 우리 밖을 못 본다(4부 요구사항).
@@ -19,10 +19,10 @@ package main
 // 표현 방식: 점유된 PE 를 Unhealthy 로 보내 kubelet 이 allocatable 에서 뺀다
 //   (device-plugin API 의 표준 수단 — 개수를 직접 줄이는 경로는 없다).
 //
-// ★[내부 시험] 중복 카운팅 수정 — **우리 파드에 할당한 PE 는 Healthy 로 둔다.**
+// 중복 카운팅 수정 — **우리 파드에 할당한 PE 는 Healthy 로 둔다.**
 //   kubelet 은 할당한 장치를 따로 기록하고 다시 내주지 않으며, 스케줄러는 파드 요청을
 //   allocatable 에서 뺀다. 그 PE 를 Unhealthy 로도 보내면 같은 파드가 두 번 빠진다
-//   (내부 시험 S4: PE 4~7 이 비었는데 두 번째 4PE 파드 75 s Pending). 그래서
+//   (PE 4~7 이 비었는데 두 번째 4PE 파드 75 s Pending). 그래서
 //     - 예약(Allocate 직후 30 s)은 더 이상 Unhealthy 사유가 아니다
 //     - ps 에 보인 pid 가 그 PE 를 할당받은 우리 파드의 프로세스면 외부 점유로 세지 않는다
 //       (pid → /proc/<pid>/cgroup 의 파드 UID = kubelet 체크포인트의 그 PE 주인)
@@ -45,7 +45,7 @@ import (
 )
 
 // smiPSLine: 범위 "| 1940701 | npu1:[0, 3] | cmd |" 와 **단일** "| 3072969 | npu0:0 | cmd |"
-//   둘 다 매치한다. ★내부 시험 1부(A 음성 대조)에서 실측: 구 정규식은 범위 형식만 잡아
+//   둘 다 매치한다. 시험(A 음성 대조)에서 실측: 구 정규식은 범위 형식만 잡아
 //   단일 PE 외부 점유가 광고에 **반영되지 않았다**(1PE 점유 중에도 8/8 광고 — 그 PE 를
 //   내주면 충돌). 시험이 검사 결함이 아니라 광고 계층 결함을 잡은 사례.
 var smiPSLine = regexp.MustCompile(`\|\s*(\d+)\s*\|\s*npu(\d+):(?:\[\s*(\d+)\s*,\s*(\d+)\s*\]|(\d+))\s*\|`)
@@ -62,9 +62,9 @@ type PEOccupancy struct {
 func peKey(npuIdx, peIdx int) string { return fmt.Sprintf("npu%d/pe%d", npuIdx, peIdx) }
 
 // scanSMIPS 는 `furiosa-smi ps` 로 실제 점유 PE 를 읽는다.
-//   ★실패를 조용히 '점유 없음' 으로 바꾸지 않는다(내부 시험 T-5). Err 를 채워 올린다.
-//   ★반드시 시한을 건다 — 시한 없는 외부 호출은 ListAndWatch 루프를 통째로 얼린다.
-//     실측(내부 시험 4부 1차): hostPID 적용 후 `cmd.Output()` 이 돌아오지 않아 갱신이
+//   실패를 조용히 '점유 없음' 으로 바꾸지 않는다. Err 를 채워 올린다.
+//   반드시 시한을 건다 — 시한 없는 외부 호출은 ListAndWatch 루프를 통째로 얼린다.
+//     실측(1차): hostPID 적용 후 `cmd.Output()` 이 돌아오지 않아 갱신이
 //     한 번도 발화하지 않았다. 크래시도 경고도 없어 "8 고정" 과 구분되지 않았다.
 func scanSMIPS(timeout time.Duration) PEOccupancy {
 	occ := PEOccupancy{Busy: map[string]string{}, At: time.Now()}
@@ -91,7 +91,7 @@ func scanSMIPS(timeout time.Duration) PEOccupancy {
 }
 
 // parseSMIPS 는 `furiosa-smi ps` 표를 PE 별 "smi_ps:pid=<pid>" 로 바꾼다.
-//   [내부 시험] scanSMIPS 에서 떼어냈다 — 단위 시험이 같은 파싱 코드를 지나게.
+//   scanSMIPS 에서 떼어냈다 — 단위 시험이 같은 파싱 코드를 지나게.
 func parseSMIPS(out string) map[string]string {
 	busy := map[string]string{}
 	sc := bufio.NewScanner(strings.NewReader(out))
@@ -163,7 +163,7 @@ func (r *reservations) active() map[string]bool {
 	return out
 }
 
-// peOwnership 은 한 주기의 「우리 파드에 할당한 PE」 판단 입력이다. [내부 시험]
+// peOwnership 은 한 주기의 「우리 파드에 할당한 PE」 판단 입력이다. 
 type peOwnership struct {
 	// owner: device ID → 파드 UID. kubelet 체크포인트의 keti.re.kr/npu-pe 항목에서
 	//   주기마다 다시 만든다 — plugin 재시작 뒤에도 그대로 복원되고, kubelet 기록에서
@@ -195,9 +195,9 @@ func (o peOwnership) ours(id, pid string) bool {
 }
 
 // healthOf 는 device ID 별 Health 사유("" = Healthy)와, 우리 파드에 할당한 PE(로그용)를 낸다.
-//   ★[내부 시험] 우리 파드에 할당한 PE 는 Healthy — 외부 점유 PE 만 Unhealthy.
+//   우리 파드에 할당한 PE 는 Healthy — 외부 점유 PE 만 Unhealthy.
 //     예약(Allocate 직후)은 사유가 아니다: kubelet 이 할당 장치를 다시 내주지 않는다.
-//   ★smi 실패 시에는 **아무 것도 Unhealthy 로 만들지 않고 경고만 한다.**
+//   smi 실패 시에는 **아무 것도 Unhealthy 로 만들지 않고 경고만 한다.**
 //     근거: 관측 실패를 '전량 점유' 로 해석하면 노드의 NPU 가 통째로 사라진다.
 //     '전량 유휴' 로 보는 위험은 남는다(외부 점유를 그 주기 동안 못 뺀다) — 그래서
 //     **조용히 넘어가지 않는다**(ListAndWatch 가 경고를 찍는다).

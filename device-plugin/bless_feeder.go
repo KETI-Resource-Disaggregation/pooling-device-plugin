@@ -1,14 +1,14 @@
 package main
 
-// bless_feeder.go — GPU 테넌트 시간축 자동 배선 (내부 시험 Part B).
+// bless_feeder.go — GPU 테넌트 시간축 자동 배선 (Part B).
 //
 // 문제: libbless 제어 소켓은 파드 기동 후에야 생기므로(Allocate 시점엔 없음)
 //   GPU Allocate 경로가 feeder 에 등록할 수 없었다 → 라이브 시간 축이 계속 꺼짐.
 // 해결: blessSockDir 아래 <devID>/bless-1.sock 을 주기 스캔해 reconcile —
-//   ★새 소켓 = feeder register+arm, ★사라진 소켓 = deregister(stale 누적 방지,
-//   내부 시험 위생 계보). 감지 주체를 watcher(소켓 생성 관측)로 둔 이유: Allocate 는
+//   새 소켓 = feeder register+arm, 사라진 소켓 = deregister(stale 누적 방지,
+//   시험 위생 계보). 감지 주체를 watcher(소켓 생성 관측)로 둔 이유: Allocate 는
 //   너무 이르고, 파드 PID 네임스페이스에서 libbless 가 pid 1 로 bless-1.sock 을
-//   결정적으로 만든다(내부 시험 실측).
+//   결정적으로 만든다.
 
 import (
 	"log"
@@ -21,8 +21,8 @@ import (
 )
 
 // blessFeederWirer reconciles bless control sockets → feeder registration.
-// [내부 시험 T-2 / 내부 시험 R-1] class 미도착 허용 틱 수.
-//   ★내부 시험 에서 watcher 가 파드 env 로부터 class 를 **선기록**하므로 정상 경로에서는
+// class 미도착 허용 틱 수.
+//   시험에서 watcher 가 파드 env 로부터 class 를 **선기록**하므로 정상 경로에서는
 //     이 유예가 발동하지 않는다. 다만 **제거하지 않고 폴백으로 남긴다** — 이유:
 //       ① watcher 가 checkpoint 매핑을 아직 못 본 순간(파드 Added 직후)에는 선기록이
 //          미뤄지고, 그때는 libbless init 을 기다려야 한다
@@ -30,44 +30,44 @@ import (
 //       ③ watcher 가 죽거나 RBAC 이 없는 환경에서도 동작해야 한다
 //     즉 선기록은 **빠른 경로**이고 이 유예는 **느린 경로**다. 둘 다 필요하다.
 //
-//   ★값 15→5 (내부 시험 R-1 실측 근거). 15틱=30초는 축 관측 창(첫 파드 기준 22초)보다
+//   값 15→5. 15틱=30초는 축 관측 창(첫 파드 기준 22초)보다
 //     길어서, class 를 끝내 못 받는 테넌트가 하나라도 섞이면 relaxed 판정이 창 안에
-//     내려지지 못했다 — 이것이 짝짓기 간헐 실패의 실제 기전이다(내부 시험 의 "init 지연"
+//     내려지지 못했다 — 이것이 짝짓기 간헐 실패의 실제 기전이다(시험의 "init 지연"
 //     가설은 부분 원인일 뿐이었다). 선기록이 붙은 지금 class 는 Allocate 후 ≤5초에
 //     도착하므로(체크포인트 동기 주기 5초) 5틱=10초면 충분하고, 관측 창 안에서
 //     유예가 만료돼 경고와 함께 판정이 진행된다.
 //   libbless init 이 CUDA 컨텍스트 생성 직후 class 를 쓰므로, 모델 로드가 긴
 //   워크로드(bert/llm)까지 감안해 15틱으로 둔다 — 현재 주기 2s 기준 ≈30s.
-//   ★폴링 주기를 줄이는 방식은 택하지 않았다 — 부하만 늘고 경합 자체는 남는다.
+//   폴링 주기를 줄이는 방식은 택하지 않았다 — 부하만 늘고 경합 자체는 남는다.
 const classGraceTicks = 5
 
-// [내부 시험 2-C] 관측 진동 방지 — 내부 시험 재분배의 값을 그대로 재사용한다.
+// 관측 진동 방지 — 시험 재분배의 값을 그대로 재사용한다.
 //   obsHoldTicks 5  = KRAKEN_REDIST_HOLD 기본값(연속 확인 횟수)
 //   obsDwellTicks 10 = KRAKEN_REDIST_DWELL 기본값(전환 후 최소 유지 구간)
-//   ★새 상수를 만들지 않는다. 두 값 모두 내부 시험 에서 진동 없이 수렴한 실적이 있다.
+//   새 상수를 만들지 않는다. 두 값 모두 시험에서 진동 없이 수렴한 실적이 있다.
 const obsHoldTicks = 5
 const obsDwellTicks = 10
 
 type blessFeederWirer struct {
 	sockDir string
 	ctrl    *ControllerClient
-	// units(devID) → (요청 LSU, 살아있음). 내부 시험: stale 배제 + LSU 비례 ratio.
+	// units(devID) → (요청 LSU, 살아있음). 시험: stale 배제 + LSU 비례 ratio.
 	units func(devID string) (int, bool)
-	// physLSU (내부 시험) — 물리 LSU. ratio = 요청LSU/물리LSU (분수 계약 복원,
-	// time_sharing.md §4). 0 이면 안전상 1(분수화 안 함=구 동작).
+	// physLSU — 물리 LSU. ratio = 요청LSU/물리LSU (분수 계약 복원,
+	// time_sharing.md). 0 이면 안전상 1(분수화 안 함=구 동작).
 	physLSU    int
 	interval   time.Duration
 	stopCh     chan struct{}
 	wg         sync.WaitGroup
 	registered map[string]int  // devID → 등록에 쓴 ratio(=units)
 	armed      map[string]bool // devID → 현재 arm 상태(쌍 판정 결과)
-	// [내부 시험 T-2] devID → class 미도착 연속 틱 수. classGraceTicks 초과 시 경고 후 진행.
+	// devID → class 미도착 연속 틱 수. classGraceTicks 초과 시 경고 후 진행.
 	classWait map[string]int
-	// [내부 시험 R-1] 유예를 이미 소진한 devID. 한 번 포기했으면 다시 붙들지 않는다 —
+	// 유예를 이미 소진한 devID. 한 번 포기했으면 다시 붙들지 않는다 —
 	//   class 를 아예 선언하지 않는 파드(시간 축 등)가 12초 보류 → 경고 → 재보류를
 	//   무한 반복해 relaxed 판정이 대부분의 틱에서 내려지지 않았다(실측 로그).
 	classGaveUp map[string]bool
-	// [내부 시험 2-C] 관측 진동 방지 — ★새 상수를 만들지 않고 내부 시험 재분배의
+	// 관측 진동 방지 — 새 상수를 만들지 않고 시험 재분배의
 	//   3겹(HOLD 5 · DWELL 10)을 그대로 재사용한다. 창(25 tick)은 스캐너가 이미
 	//   게이트(3.0s)로 대신하므로 옮기지 않는다.
 	//   obsSeen  : devID → (마지막으로 본 관측값, 연속 관측 횟수)
@@ -76,25 +76,25 @@ type blessFeederWirer struct {
 	obsHold    map[string]int
 	lastSwitch map[string]int64
 	tick       int64
-	// [내부 시험 2-D / T-7] 관측 class 기록 자리에 선언 class 와 같은 위생을 옮긴다.
+	// 관측 class 기록 자리에 선언 class 와 같은 위생을 옮긴다.
 	//   effReason: devID → 마지막 유효 class 사유(이벤트 중복 발행 억제)
 	effReason map[string]string
-	// [내부 시험] devID → 등록에 쓴 소켓 경로. 경로가 바뀌면 재등록한다.
-	//   ★근본 원인(실측): devID 는 재사용되고 종료된 파드의 bless-*.sock 파일이 디렉터리에
+	// devID → 등록에 쓴 소켓 경로. 경로가 바뀌면 재등록한다.
+	//   근본 원인(실측): devID 는 재사용되고 종료된 파드의 bless-*.sock 파일이 디렉터리에
 	//     남는다. Allocate 직후(새 파드의 libbless 가 아직 소켓을 만들기 전) 스캔이 돌면
 	//     **죽은 소켓으로 등록**된다. 이후 units 가 그대로라 재등록이 일어나지 않아
 	//     time_stats 명령이 영원히 허공으로 가고 charged 가 0 에 머문다
-	//     → occupancy 한쪽이 0 → 시간 축 "비=0" (내부 시험 미규명 현상의 정체).
+	//     → occupancy 한쪽이 0 → 시간 축 "비=0" (미규명 현상의 정체).
 	registeredSock map[string]string
 }
 
-// ── [내부 시험 2부] Deep Scanner 관측 분류 연결 ────────────────────────────────
+// ── Deep Scanner 관측 분류 연결 ────────────────────────────────
 //
-// ★기본 꺼짐. KRAKEN_SCANNER_LINK=1 로 켠다. 꺼지면 obs_class 를 읽지 않으므로
+// 기본 꺼짐. KRAKEN_SCANNER_LINK=1 로 켠다. 꺼지면 obs_class 를 읽지 않으므로
 //   기존 동작과 한 비트도 다르지 않다.
 //
 // 관측 class 는 controller/scanner/scan_loop.py 가 <sockDir>/<devID>/obs_class 에
-// 쓴다. 그 파일은 **표본 충분성 게이트**(경과 3.0s AND 커널 180개, 내부 시험 1-A 유도)를
+// 쓴다. 그 파일은 **표본 충분성 게이트**(경과 3.0s AND 커널 180개, 유도)를
 // 통과한 뒤에만 생긴다 — 통과 전에는 파일이 없고, 없으면 선언만 본다.
 var scannerLink = os.Getenv("KRAKEN_SCANNER_LINK") == "1"
 
@@ -116,10 +116,10 @@ func readObsClass(dir string) string {
 	return "" // UNKNOWN 포함 — 근거 없음으로 취급
 }
 
-// effectiveClass merges declaration and observation (내부 시험 설계 전제 3).
+// effectiveClass merges declaration and observation (설계 전제 3).
 //
-// ★관측은 **안전한 방향으로만** 선언을 뒤집는다. 게이트를 떼는 쪽이 위험 방향이다 —
-//   연산 집약 작업을 풀어주면 독차지해 옆 작업의 계약 몫이 깨진다(내부 시험 게이트없음
+// 관측은 **안전한 방향으로만** 선언을 뒤집는다. 게이트를 떼는 쪽이 위험 방향이다 —
+//   연산 집약 작업을 풀어주면 독차지해 옆 작업의 계약 몫이 깨진다(시험 게이트없음
 //   유지율 0.477). 잘못 거는 것은 이득만 잃는다(대칭 0.359 vs 배치측만 0.438).
 //
 //   선언 memory + 관측 COMPUTE_BOUND → 중립("")으로 후퇴 = 그 테넌트는 arm 된다
@@ -131,8 +131,8 @@ func effectiveClass(decl, obs string) (string, string) {
 	if obs == "" {
 		return decl, "선언" // 게이트 통과 전 = 지금과 같음
 	}
-	// 2-A 판정표: 풀어줄 후보 칸 — 근거는 내부 시험 prefill×decode(관측 COMPUTE×MIXED)
-	//   0.72 → 1.09. ★그 근거는 하네스 워크로드에 한정된다(내부 시험 1-D).
+	// 2-A 판정표: 풀어줄 후보 칸 — 근거는 시험 prefill×decode(관측 COMPUTE×MIXED)
+	//   0.72 → 1.09. 그 근거는 하네스 워크로드에 한정된다.
 	obsVictim := obs == "MEMORY_BOUND" || obs == "MIXED"
 	switch decl {
 	case "memory":
@@ -157,8 +157,8 @@ func effectiveClass(decl, obs string) (string, string) {
 }
 
 // relaxedDecision computes per-tenant arm state by the pair-wise rule
-// (내부 시험 A-0: 격리는 aggressor 에게만, victim 은 풀어준다). 반환: devID→arm(=gate).
-//   · aggressor(compute) 와 victim(memory) 가 ★공존할 때만 victim 을 해제(arm=false).
+// (격리는 aggressor 에게만, victim 은 풀어준다). 반환: devID→arm(=gate).
+//   · aggressor(compute) 와 victim(memory) 가 공존할 때만 victim 을 해제(arm=false).
 //   · 동종(전부 compute 또는 전부 memory) / 미선언 혼재 → 전원 arm(strict, 안전).
 //     이유: memory 만 둘이면 양쪽 해제 = 몫 제어 소멸(A-0 금지).
 func relaxedDecision(classes map[string]string) map[string]bool {
@@ -201,12 +201,12 @@ func newBlessFeederWirer(sockDir string, ctrl *ControllerClient,
 }
 
 // scanned holds a live tenant's socket path, requested LSU (ratio), and
-// declared workload class (내부 시험 — "compute"|"memory"|""(미선언)).
+// declared workload class (시험 — "compute"|"memory"|""(미선언)).
 type scanned struct {
 	sock  string
 	units int
 	class string
-	obs   string // [내부 시험] 스캐너 관측 분류 (게이트 통과 후에만 채워진다)
+	obs   string // 스캐너 관측 분류 (게이트 통과 후에만 채워진다)
 }
 
 // readClass reads the declared workload class file (libbless BLESS_CLASS_LOG).
@@ -235,19 +235,19 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 			continue
 		}
 		devID := e.Name()
-		// ★stale 배제: 소켓 파일은 파드 사망 후에도 디스크에 남는다. 현재 할당된
+		// stale 배제: 소켓 파일은 파드 사망 후에도 디스크에 남는다. 현재 할당된
 		// 테넌트만 등록 대상. units==0 이면 무효.
 		u, live := 0, true
 		if w.units != nil {
 			u, live = w.units(devID)
 		}
 		if !live || u <= 0 {
-			// [내부 시험 4부] 할당 해제된 devID 의 잔재 소켓 회수 — 여기가 실제
+			// 할당 해제된 devID 의 잔재 소켓 회수 — 여기가 실제
 			// 잔재가 쌓이는 자리다(파드 종료 → units 0 → 스캔 제외 → 파일 잔존).
 			reapDeadSocks(filepath.Join(w.sockDir, devID))
 			continue
 		}
-		// ★내부 시험: bless-*.sock glob. libbless 소켓명은 컨테이너 PID(getpid())로
+		// 시험: bless-*.sock glob. libbless 소켓명은 컨테이너 PID(getpid())로
 		// 결정 — 워크로드가 pid 1 이 아니면(예: `bash -c "python ..."` 에서 python
 		// 은 bash 의 자식) bless-1.sock 이 아니다. bless-1.sock 하드코딩은 그런
 		// 워크로드(실 추론 등)를 놓쳐 무게이트가 됐다. 소켓 파일 아무거나 매칭.
@@ -260,7 +260,7 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 	return out
 }
 
-// ratioOf converts requested LSU to the feeder's fractional ratio (내부 시험
+// ratioOf converts requested LSU to the feeder's fractional ratio (시험
 // 계약 복원): ratio = 요청LSU / 물리LSU. strict(Σreq=물리) → Σratio=1.0 → 각자 몫.
 // relaxed(aggressor만 armed) → Σ<1 → denom 하한 1.0 → aggressor 가 그 분수로 스로틀.
 // 오버커밋(Σreq>물리) → Σratio>1 → 비례 정규화(시분할 흡수). physLSU<=0 이면 구 동작.
@@ -273,7 +273,7 @@ func (w *blessFeederWirer) ratioOf(units int) float64 {
 
 // sockAlive reports whether a unix datagram socket file has a live listener.
 //
-//   ★필요한 이유(내부 시험 실측): devID 는 재사용되고 종료된 파드의 bless-<pid>.sock
+//   필요한 이유: devID 는 재사용되고 종료된 파드의 bless-<pid>.sock
 //     파일이 디렉터리에 남는다. mtime 만 보면 **죽은 소켓에 등록**되고, 그 뒤 보낸
 //     arm/credit 명령이 허공으로 간다. 파드는 mode=0 time_credit=-1 로 남아
 //     charged 가 영구 0 이 되는데 feeder status 는 armed=true 로 보인다(거짓 양성).
@@ -290,24 +290,24 @@ func sockAlive(path string) bool {
 }
 
 // staleSockGrace: 죽은 소켓 파일을 지우기 전 유예. classGraceTicks(5틱 — libbless
-// init 이 소켓을 만들고 class 를 쓰기까지의 시간 규모, 내부 시험)와 같은 근거를 재사용
+// init 이 소켓을 만들고 class 를 쓰기까지의 시간 규모, 시험)와 같은 근거를 재사용
 // 한다 — bind 직후 판정 흔들림(TOCTOU)을 mtime 유예로 배제한다.
 const staleSockGraceTicks = classGraceTicks
 
 // feederScanInterval: 스캔 폴링 주기 — wirer.interval 과 잔재 소켓 유예 계산이
-// 같은 값을 쓰도록 상수로 뽑았다(내부 시험 4부).
+// 같은 값을 쓰도록 상수로 뽑았다.
 const feederScanInterval = 2 * time.Second
 
 // reapDeadSocks removes dead bless-*.sock files in dir.
 //
-// [내부 시험 4부] 죽은 잔재 소켓은 **파일도 지운다** — 내부 시험(16개)·151(119개)·
+// 죽은 잔재 소켓은 **파일도 지운다** — 시험(16개)·151(119개)·
 // 152(24개)를 손으로 지웠던 회수 경로의 자동화. 할당 중(findBlessSock 경유)과
 // **할당 해제 후(scan 의 units<=0 경로 — 실제 잔재가 쌓이는 자리)** 둘 다 돈다.
 // 안전 논거:
 //   · 삭제 대상 = sockAlive false(리스너 없음 확정) **그리고** mtime 이
 //     staleSockGrace 이전. 새 파드의 소켓은 bind 가 파일을 만들므로 살아 있고
 //     (sockAlive true), devID 재사용이어도 새 파드는 자기 pid 이름으로 새 파일을
-//     만든다(내부 시험) — 같은 파일을 지울 일이 없다. 같은 pid 재사용으로 파일명이
+//     만든다 — 같은 파일을 지울 일이 없다. 같은 pid 재사용으로 파일명이
 //     겹치는 극단 경우도 그 파일이 살아 있으면 안 지워짐.
 //   · mtime 유예: bind 직후 잠깐 dial 이 흔들려도(이론상) 갓 만든 파일은 안 지운다.
 func reapDeadSocks(dir string) {
@@ -320,7 +320,7 @@ func reapDeadSocks(dir string) {
 		}
 		if !sockAlive(p) && fi.ModTime().Before(graceAgo) {
 			if rmErr := os.Remove(p); rmErr == nil {
-				log.Printf("[bless-feeder][내부 시험] 잔재 소켓 회수: %s (리스너 없음·유예 %d틱 경과)",
+				log.Printf("[bless-feeder] 잔재 소켓 회수: %s (리스너 없음·유예 %d틱 경과)",
 					p, staleSockGraceTicks)
 			} else {
 				log.Printf("[bless-feeder][경고] 잔재 소켓 삭제 실패 %s: %v", p, rmErr)
@@ -341,7 +341,7 @@ func findBlessSock(dir string) string {
 			continue
 		}
 		if !sockAlive(p) {
-			continue // [내부 시험] 죽은 잔재 소켓 배제
+			continue // 죽은 잔재 소켓 배제
 		}
 		if mt := fi.ModTime().UnixNano(); mt >= bestT { // 최신 소켓(재기동 대비)
 			bestT = mt
@@ -352,17 +352,17 @@ func findBlessSock(dir string) string {
 }
 
 // reconcile registers newly-seen sockets and deregisters vanished ones.
-// ★내부 시험: ratio = 요청 LSU. feeder 가 매 tick armed 집합에서 ratio_i/Σ 로
+// 시험: ratio = 요청 LSU. feeder 가 매 tick armed 집합에서 ratio_i/Σ 로
 // 정규화하므로(Σt=1 완전배분), 테넌트 추가·제거 시 남은 테넌트 비율은 자동
 // 재계산된다 — 등록 시 raw units 만 넣으면 된다. LSU 가 바뀌면(재할당) ratio 갱신.
 func (w *blessFeederWirer) reconcile() {
 	live := w.scan()
-	// 1) 신규 등록 / ratio 갱신 (LSU 비례, ★분수 계약: ratio=요청LSU/물리LSU)
+	// 1) 신규 등록 / ratio 갱신 (LSU 비례, 분수 계약: ratio=요청LSU/물리LSU)
 	for devID, s := range live {
 		prev, known := w.registered[devID]
 		logPath := filepath.Join(w.sockDir, devID, "feed.log")
 		ratio := w.ratioOf(s.units)
-		// [내부 시험] 소켓 경로가 바뀌었으면 units 가 같아도 재등록한다.
+		// 소켓 경로가 바뀌었으면 units 가 같아도 재등록한다.
 		if known && w.registeredSock[devID] != s.sock {
 			if err := w.ctrl.FeederRegister(devID, s.sock, logPath, ratio, "gpu"); err != nil {
 				log.Printf("[bless-feeder] 소켓 갱신 재등록 실패 %s: %v (재시도)", devID, err)
@@ -371,7 +371,7 @@ func (w *blessFeederWirer) reconcile() {
 			log.Printf("[bless-feeder] 소켓 갱신: %s %s → %s (죽은 소켓 선점 해소)",
 				devID, filepath.Base(w.registeredSock[devID]), filepath.Base(s.sock))
 			w.registeredSock[devID] = s.sock
-			// ★재등록만으로는 부족하다. 죽은 소켓에 보냈던 arm/release 는 파드에
+			// 재등록만으로는 부족하다. 죽은 소켓에 보냈던 arm/release 는 파드에
 			//   도달하지 않았으므로 libbless 는 여전히 mode=0 time_credit=-1 이다
 			//   (실측: status 는 armed=true 인데 target_share=None, charged 가 영구 0).
 			//   상태 캐시를 지워 다음 판정이 arm/release 를 **다시 보내게** 한다.
@@ -395,13 +395,13 @@ func (w *blessFeederWirer) reconcile() {
 		}
 		w.registered[devID] = s.units
 	}
-	// 2) ★쌍 판정 (내부 시험): 현재 공존 조합으로 arm/release 재계산. 조합이 바뀌면
+	// 2) 쌍 판정: 현재 공존 조합으로 arm/release 재계산. 조합이 바뀌면
 	//    (테넌트 추가·제거) 매 스캔 재평가된다.
 	//
-	// [내부 시험 T-2] class 미도착 시 판정 보류.
+	// class 미도착 시 판정 보류.
 	//   class 파일은 libbless init 이 쓰고 여기서는 폴링으로 읽으므로, 파드가 갓 뜬
 	//   시점에는 비어 있을 수 있다. 그 상태로 판정하면 이종 쌍이 성립하지 않아
-	//   victim 이 arm 으로 남는다(내부 시험 3-A: 6축 연속 실행에서 간헐 FAIL).
+	//   victim 이 arm 으로 남는다(6축 연속 실행에서 간헐 FAIL).
 	//   → 빈 class 가 하나라도 있으면 이번 라운드 판정을 건너뛰고 다음 폴링을 기다린다.
 	//   대기 상한 = 폴링 주기 × classGraceTicks. libbless init 은 CUDA 컨텍스트 생성
 	//   직후 쓰므로 모델 로드가 긴 워크로드까지 감안해 5틱(≈30s)으로 잡는다.
@@ -410,7 +410,7 @@ func (w *blessFeederWirer) reconcile() {
 	pendingClass := 0
 	w.tick++
 	for devID, s := range live {
-		// [내부 시험 2-C] 관측이 obsHoldTicks 연속으로 같아야 채택한다.
+		// 관측이 obsHoldTicks 연속으로 같아야 채택한다.
 		obs := s.obs
 		if obs != "" {
 			if w.obsSeen[devID] == obs {
@@ -432,7 +432,7 @@ func (w *blessFeederWirer) reconcile() {
 		if scannerLink && w.effReason[devID] != why {
 			w.effReason[devID] = why
 			if why != "선언" && why != "선언-일치" {
-				log.Printf("[bless-feeder][내부 시험] %s 유효class=%q 사유=%s "+
+				log.Printf("[bless-feeder] %s 유효class=%q 사유=%s "+
 					"(선언=%q 관측=%q)", devID, eff, why, s.class, s.obs)
 			}
 		}
@@ -446,7 +446,7 @@ func (w *blessFeederWirer) reconcile() {
 		}
 	}
 	if pendingClass > 0 {
-		// 상한을 넘긴 것이 있으면 더 기다리지 않고 진행하되 경고를 남긴다(T-5 규칙).
+		// 상한을 넘긴 것이 있으면 더 기다리지 않고 진행하되 경고를 남긴다(규칙).
 		overdue := false
 		for devID, n := range w.classWait {
 			if n > classGraceTicks {
@@ -459,7 +459,7 @@ func (w *blessFeederWirer) reconcile() {
 			}
 		}
 		if !overdue {
-			// ★보류하는 것은 **relaxed 해제 판정**뿐이다. 신규 테넌트를 arm 하지 않고
+			// 보류하는 것은 **relaxed 해제 판정**뿐이다. 신규 테넌트를 arm 하지 않고
 			//   보류하면 게이트가 아예 걸리지 않아 시간 축이 죽는다(1차 수정의 회귀).
 			//   안전 기본값은 strict(arm) — relaxed 는 이종 쌍 근거가 있을 때만 내린다.
 			for devID := range live {
@@ -483,7 +483,7 @@ func (w *blessFeederWirer) reconcile() {
 		if cur, ok := w.armed[devID]; ok && cur == arm {
 			continue // 상태 동일 — 재호출 생략
 		}
-		// [내부 시험 2-C] DWELL — 전환 직후 재전환을 막는다. ★첫 배치는 막지 않는다
+		// DWELL — 전환 직후 재전환을 막는다. 첫 배치는 막지 않는다
 		//   (아직 arm 상태가 없으면 게이트가 아예 안 걸린다 = 시간 축 사망).
 		if _, decided := w.armed[devID]; decided && scannerLink {
 			if last, ok := w.lastSwitch[devID]; ok && w.tick-last < obsDwellTicks {
@@ -507,7 +507,7 @@ func (w *blessFeederWirer) reconcile() {
 		log.Printf("[bless-feeder] 쌍판정: %s → %s (class=%q 사유=%s)", devID,
 			map[bool]string{true: "arm(gate)", false: "release(victim)"}[arm],
 			classes[devID], reasons[devID])
-		// [내부 시험 2-B 5] 전환마다 사유를 실은 이벤트. ★③ 에 이벤트를 처음 붙이는 것이다
+		// 전환마다 사유를 실은 이벤트. ③ 에 이벤트를 처음 붙이는 것이다
 		//   (0-A: 지금까지 ControlModeSwitched 는 ④ 의 단계 전환에만 있었다).
 		//   첫 배치는 전환이 아니므로 발행하지 않는다.
 		if wasDecided && w.ctrl != nil {
@@ -523,7 +523,7 @@ func (w *blessFeederWirer) reconcile() {
 	w.reconcileVanished(live)
 }
 
-// reconcileVanished deregisters sockets that disappeared. [내부 시험 T-2] 쌍 판정을
+// reconcileVanished deregisters sockets that disappeared. 쌍 판정을
 // 보류하는 경로에서도 stale 정리는 계속되어야 하므로 분리했다.
 func (w *blessFeederWirer) reconcileVanished(live map[string]scanned) {
 	for devID := range w.registered {
@@ -536,8 +536,8 @@ func (w *blessFeederWirer) reconcileVanished(live map[string]scanned) {
 			delete(w.classWait, devID)
 			delete(w.classGaveUp, devID) // devID 재사용 대비 초기화
 			delete(w.registeredSock, devID)
-			// [내부 시험 2-D / T-7] 관측 상태도 같은 자리에서 지운다.
-			//   ★내부 시험 §5-4 에서 선언 class·podref 를 지우지 않아 devID 재사용 시
+			// 관측 상태도 같은 자리에서 지운다.
+			//   시험에서 선언 class·podref 를 지우지 않아 devID 재사용 시
 			//     앞 파드의 값이 남아 사고가 났다. 같은 실수를 옮기지 않는다.
 			delete(w.obsSeen, devID)
 			delete(w.obsHold, devID)

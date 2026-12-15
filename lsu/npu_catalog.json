@@ -1,6 +1,6 @@
 {
  "schema_version": "1.0",
- "note": "RNGD 공식 아티팩트의 tensor_parallel_size. 내부 시험 1부 전수 조사. tp 를 확인하지 못한 모델은 등재하지 않는다 — 없으면 판정 보류(경고)다.",
+ "note": "RNGD 공식 아티팩트의 tensor_parallel_size. 시험 전수 조사. tp 를 확인하지 못한 모델은 등재하지 않는다 — 없으면 판정 보류(경고)다.",
  "generated_from": [
   "fxb show 매니페스트",
   "artifact.json"
@@ -84,19 +84,19 @@
   },
   "furiosa-ai/Qwen3-30B-A3B-FP8": {
    "tp": 16,
-   "src": "내부 시험 확인분"
+   "src": "시험 확인분"
   },
   "furiosa-ai/Qwen3-4B-FP8": {
    "tp": 8,
-   "src": "내부 시험 확인분"
+   "src": "시험 확인분"
   },
   "furiosa-ai/Qwen3-Embedding-0.6B": {
    "tp": 8,
-   "src": "내부 시험 확인분"
+   "src": "시험 확인분"
   },
   "furiosa-ai/Qwen3-Embedding-4B": {
    "tp": 8,
-   "src": "내부 시험 확인분"
+   "src": "시험 확인분"
   },
   "furiosa-ai/Qwen3-Embedding-8B": {
    "tp": 8,
@@ -104,11 +104,11 @@
   },
   "furiosa-ai/Qwen3-Reranker-0.6B": {
    "tp": 8,
-   "src": "내부 시험 확인분"
+   "src": "시험 확인분"
   },
   "furiosa-ai/Qwen3-Reranker-4B": {
    "tp": 8,
-   "src": "내부 시험 확인분"
+   "src": "시험 확인분"
   },
   "furiosa-ai/Qwen3-Reranker-8B": {
    "tp": 8,
@@ -116,11 +116,11 @@
   },
   "furiosa-ai/Qwen3-VL-2B-Instruct": {
    "tp": 8,
-   "src": "내부 시험 확인분"
+   "src": "시험 확인분"
   },
   "furiosa-ai/bge-m3": {
    "tp": 8,
-   "src": "내부 시험 확인분"
+   "src": "시험 확인분"
   },
   "furiosa-ai/bge-reranker-v2-m3": {
    "tp": 8,
@@ -132,7 +132,7 @@
   },
   "furiosa-ai/harrier-oss-v1-0.6b": {
    "tp": 8,
-   "src": "내부 시험 확인분"
+   "src": "시험 확인분"
   }
  }
 }

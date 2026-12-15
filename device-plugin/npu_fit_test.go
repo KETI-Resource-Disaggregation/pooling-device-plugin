@@ -9,7 +9,7 @@ func TestNPUFitExact(t *testing.T) {
 	}
 }
 
-// tp=8 모델 22종이 8PE 를 받는 경로 — 내부 시험 §7 의 "8PE 경로를 없앤다" 오류 방지.
+// tp=8 모델 22종이 8PE 를 받는 경로 — 시험의 "8PE 경로를 없앤다" 오류 방지.
 func TestNPUFitTP8Gets8PE(t *testing.T) {
 	v := NPUFit(8, 8)
 	if !v.OK || v.Actionable {
@@ -39,7 +39,7 @@ func TestNPUFitOverWarnsNotRejects(t *testing.T) {
 	}
 }
 
-// ★tp 미상이면 조용히 막지도, 조용히 통과시키지도 않는다(호출자가 경고).
+// tp 미상이면 조용히 막지도, 조용히 통과시키지도 않는다(호출자가 경고).
 func TestNPUFitUnknownTP(t *testing.T) {
 	for _, tp := range []int{0, -1} {
 		v := NPUFit(4, tp)

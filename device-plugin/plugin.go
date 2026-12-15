@@ -37,8 +37,8 @@ const (
 // so the pod watcher can call Deregister with the correct tenant_idx.
 type allocationRecord struct {
 	tenantIdx int
-	units     int       // 요청 LSU 수 (내부 시험 — 시간축 auto-arm ratio 를 LSU 비례로)
-	at        time.Time // [내부 시험] 할당 시각 — 재조정 유예 판정용
+	units     int       // 요청 LSU 수 (시간축 auto-arm ratio 를 LSU 비례로)
+	at        time.Time // 할당 시각 — 재조정 유예 판정용
 }
 
 // DevicePlugin implements the K8s Device Plugin v1beta1 gRPC interface.
@@ -61,21 +61,21 @@ type DevicePlugin struct {
 	controller *ControllerClient
 	gpus       []GPUInfo
 
-	// ocFactor (내부 시험 이중제수) — 광고 LSU = 물리 LSU × ocFactor. 광고·메모리
+	// ocFactor (이중제수) — 광고 LSU = 물리 LSU × ocFactor. 광고·메모리
 	// 제수는 광고 LSU, 컴퓨트 pct 제수는 물리 LSU. 1.0 = 오버커밋 없음(기본).
 	ocFactor float64
 
 	// blessSO/blessSockDir enable libbless LD_PRELOAD injection on Allocate
-	// (내부 시험 — 시분할 제어 경로). blessSockDir 은 컨테이너 /tmp 로 마운트되어
+	// (시분할 제어 경로). blessSockDir 은 컨테이너 /tmp 로 마운트되어
 	// libbless 제어 소켓(/tmp/bless-<pid>.sock)을 호스트에 노출한다.
 	blessSO      string
 	blessSockDir string
-	// mpsPipeDir enables MPS mode (내부 시험 Part B): 지정 시 Allocate 가 파이프
+	// mpsPipeDir enables MPS mode (Part B): 지정 시 Allocate 가 파이프
 	// 디렉토리를 마운트하고 BLESS_SPACE_MODE=mps_env 를 주입한다 — 공간 제한을
-	// MPS 서버가 강제(내부 시험 (B) 구성). 비우면 기존(ctx affinity 폴백) 그대로.
+	// MPS 서버가 강제(시험 (B) 구성). 비우면 기존(ctx affinity 폴백) 그대로.
 	mpsPipeDir string
 
-	// [내부 시험] tracerSO/cuptiDir enable CUPTI 커널 관측 주입 (기본 꺼짐).
+	// tracerSO/cuptiDir enable CUPTI 커널 관측 주입 (기본 꺼짐).
 	//   tracerSO   = kernel_tracer.so 호스트 경로 (LD_PRELOAD 에 libbless 뒤로 붙음)
 	//   cuptiDir   = libcupti.so.12 가 있는 호스트 디렉토리
 	// libcupti 는 LD_LIBRARY_PATH 가 아니라 **LD_PRELOAD 로 함께 싣는다** —
@@ -86,12 +86,12 @@ type DevicePlugin struct {
 	tracerFlushMS int
 	tracerBufKB   int
 
-	// [내부 시험] fastTeardownDir = sitecustomize.py 가 든 호스트 디렉터리.
+	// fastTeardownDir = sitecustomize.py 가 든 호스트 디렉터리.
 	//   지정 시 GPU Allocate 가 PYTHONPATH + BLESS_FAST_TEARDOWN=1 을 주입한다.
-	//   기본 빈 값 = 꺼짐(마운트도 env 도 없다 — 내부 시험 tracer 와 같은 규약).
+	//   기본 빈 값 = 꺼짐(마운트도 env 도 없다 — tracer 와 같은 규약).
 	fastTeardownDir string
 
-	// [내부 시험] boosterRegister — Allocate 시 Booster 자동 등록 (KRAKEN_BOOSTER=1).
+	// boosterRegister — Allocate 시 Booster 자동 등록 (KRAKEN_BOOSTER=1).
 	boosterRegister bool
 
 	// devices maps device_id → *pluginapi.Device (authoritative state for ListAndWatch)
@@ -134,7 +134,7 @@ func NewDevicePlugin(
 }
 
 // SetOvercommitFactor updates the factor and rebuilds the advertised device set
-// (내부 시험 — factor 는 catalog 로드 후 설정되므로 광고 device 맵을 다시 만든다).
+// (factor 는 catalog 로드 후 설정되므로 광고 device 맵을 다시 만든다).
 func (p *DevicePlugin) SetOvercommitFactor(f float64) {
 	if f > 0 {
 		p.ocFactor = f
@@ -229,7 +229,7 @@ func gpuIdxOf(id string) (int, error) {
 // and the GPU's total units is gpu.LSU; otherwise it is one slice out of
 // slicesPerGPU.  Returns virtual SM count, virtual memory (MB) and MPS percent.
 func (p *DevicePlugin) sliceSpec(gpu GPUInfo, reqUnits int) (virtualSM int32, virtualMemMB int32, mpsPct int) {
-	// ★이중제수 (내부 시험 §Part A): 컴퓨트(pct·SM)는 물리 LSU 로, 메모리는 광고 LSU 로.
+	// 이중제수 (A): 컴퓨트(pct·SM)는 물리 LSU 로, 메모리는 광고 LSU 로.
 	phys := p.physicalUnits(gpu) // 컴퓨트 100% 기준 (물리)
 	adv := p.unitsPerGPU(gpu)    // 메모리 안전 기준 (광고 = 물리×factor)
 	if phys <= 0 {
@@ -239,8 +239,8 @@ func (p *DevicePlugin) sliceSpec(gpu GPUInfo, reqUnits int) (virtualSM int32, vi
 		adv = 1
 	}
 	// 컴퓨트: 물리 기준 비례. ΣreqUnits 는 광고 LSU(=물리×factor)까지 admit 되므로
-	// Σpct 는 100×factor% 까지 오른다 = 오버커밋의 실체. ★버그 아님 — Σ>100% 정상
-	// (누가 클램프하면 오버커밋이 사라진다, 내부 시험 §Part A). 단 개별 테넌트의 pct 는
+	// Σpct 는 100×factor% 까지 오른다 = 오버커밋의 실체. 버그 아님 — Σ>100% 정상
+	// (누가 클램프하면 오버커밋이 사라진다, A). 단 개별 테넌트의 pct 는
 	// MPS 유효 범위(1~100)로 클램프한다(단일 클라이언트가 >100% 는 무의미).
 	virtualSM = int32(int64(gpu.SmCount) * int64(reqUnits) / int64(phys))
 	mpsPct = 100 * reqUnits / phys
@@ -409,7 +409,7 @@ func (p *DevicePlugin) refreshHealth() bool {
 }
 
 // IsRegisteredDevice reports whether devID is a canonical(등록에 실제 사용된)
-// device ID. Watcher 가 deregister 대상 선별에 사용 (내부 시험: LSU 모드에서
+// device ID. Watcher 가 deregister 대상 선별에 사용 (시험: LSU 모드에서
 // 파드당 N개 ID 중 1개만 등록되므로, 나머지 N-1개 시도는 노이즈였음).
 func (p *DevicePlugin) IsRegisteredDevice(devID string) bool {
 	_, ok := p.allocations.Load(devID)
@@ -418,7 +418,7 @@ func (p *DevicePlugin) IsRegisteredDevice(devID string) bool {
 
 // AllocatedOlderThan returns canonical device IDs allocated more than d ago.
 //
-// [내부 시험 Part D] ★유예가 필수다. podToDevices 는 kubelet 체크포인트를 15초 주기로 읽으므로
+// 유예가 필수다. podToDevices 는 kubelet 체크포인트를 15초 주기로 읽으므로
 // 방금 할당된 파드는 아직 그 맵에 없다. 유예 없이 대조하면 **살아있는 슬롯을 고아로 오판해
 // 회수**한다(실측: 할당 2초 만에 회수돼 axis 시간축·relaxed 축이 FAIL 했다).
 // 유예는 체크포인트 주기(15s)보다 넉넉히 크게 잡는다.
@@ -437,19 +437,19 @@ func (p *DevicePlugin) AllocatedOlderThan(d time.Duration) []string {
 }
 
 // RestoreAllocations reseeds p.allocations from the kubelet checkpoint after a
-// plugin restart. [내부 시험 5-A 실측 결함 수정]
+// plugin restart. 
 //
-// ★없으면: 재기동 후 RequestedUnits 가 전부 (0,false) → bless_feeder 의 scan 이
+// 없으면: 재기동 후 RequestedUnits 가 전부 (0,false) → bless_feeder 의 scan 이
 //   라이브 소켓을 stale 로 배제 → feeder 재등록 0건 → 이미 armed(time_mode=1)인
 //   파드는 time_add 공급이 끊겨 커널 게이트에서 **영구 동결**된다
 //   (실측: e140-victim kernels=54 정지. 파드는 Running 이라 아무 경보도 없다 —
 //   조용한 사고, T-5. entrypoint 원자 교체(1-A)로 안 죽게 된 파드가 이번엔 굶었다).
-//   NPU 모델 슬롯의 RestoreFromCheckpoint(내부 시험)와 같은 계열의 복원이다.
+//   NPU 모델 슬롯의 RestoreFromCheckpoint와 같은 계열의 복원이다.
 //
 // canonical devID = Allocate 가 소켓 디렉터리를 마운트한 ID(= controller tenant_id).
 //   체크포인트는 ID 순서를 보장하지 않고, 소켓 **디렉터리**는 지난 할당들의 잔재로
 //   거의 전부 실존한다(실측: 178개 전부) — 디렉터리 유무로는 못 고른다.
-//   ★라이브 bless-*.sock 이 있는 ID(findBlessSock, 생사 확인 포함)가 canonical 이다.
+//   라이브 bless-*.sock 이 있는 ID(findBlessSock, 생사 확인 포함)가 canonical 이다.
 //   소켓이 아직 없으면(libbless init 전) 복원 보류 — 그 상태로는 와이어러도 어차피
 //   배선할 수 없고, init 되면 다음 복원 기회가 없으므로 경고를 남긴다.
 //   tenantIdx 는 재기동 후 알 수 없어 -1 로 둔다(그 값의 소비처는 Allocate 시
@@ -486,7 +486,7 @@ func (p *DevicePlugin) RestoreAllocations(checkpointPath, resourceName, sockDir 
 		}
 		if canonical == "" {
 			// libbless 가 아직 init 전이었거나 이미 정리된 파드 —
-			// 조용히 넘기지 않는다(T-5).
+			// 조용히 넘기지 않는다.
 			log.Printf("[plugin] 할당 복원 보류: pod=%s units=%d — 라이브 bless 소켓 미발견",
 				entry.PodUID, len(ids))
 			continue
@@ -509,7 +509,7 @@ func (p *DevicePlugin) ForgetDevice(devID string) {
 }
 
 // RequestedUnits returns the requested LSU count for an active allocation
-// (내부 시험 — 시간축 auto-arm ratio). 0,false = 할당 없음(=stale). bless_feeder
+// (시간축 auto-arm ratio). 0,false = 할당 없음(=stale). bless_feeder
 // 가 이걸로 (a) stale 배제 (b) LSU 비례 ratio 를 얻는다.
 func (p *DevicePlugin) RequestedUnits(devID string) (int, bool) {
 	v, ok := p.allocations.Load(devID)
@@ -606,7 +606,7 @@ func (p *DevicePlugin) Allocate(
 			},
 		}
 
-		// GPU 디바이스 부여 (내부 시험 Part A — CDI 채택안):
+		// GPU 디바이스 부여 (Part A — CDI 채택안):
 		// containerd(enable_cdi)가 /var/run/cdi/nvidia.yaml 스펙으로 디바이스
 		// 노드 + 드라이버 라이브러리 + ldcache 훅을 주입한다. runtimeClass·
 		// NVIDIA_VISIBLE_DEVICES 수동 지정 불요. UUID 한정이라 다중 GPU 에서도
@@ -617,7 +617,7 @@ func (p *DevicePlugin) Allocate(
 			}
 		}
 
-		// MPS 모드 (내부 시험 Part B — 독립 롤백: --mps-pipe-dir 제거로 해제):
+		// MPS 모드 (Part B — 독립 롤백: --mps-pipe-dir 제거로 해제):
 		if p.mpsPipeDir != "" {
 			car.Envs["CUDA_MPS_PIPE_DIRECTORY"] = p.mpsPipeDir
 			car.Envs["BLESS_SPACE_MODE"] = "mps_env"
@@ -626,8 +626,8 @@ func (p *DevicePlugin) Allocate(
 			})
 		}
 
-		// libbless LD_PRELOAD 주입 (내부 시험). BLESS_LIMIT_PCT 는 0<v<100 만
-		// 유효(v=100 도 암묵 50% 캡으로 떨어짐 — 내부 시험 §2.3)이므로 99 로 클램프.
+		// libbless LD_PRELOAD 주입. BLESS_LIMIT_PCT 는 0<v<100 만
+		// 유효(v=100 도 암묵 50% 캡으로 떨어짐)이므로 99 로 클램프.
 		if p.blessSO != "" {
 			pct := mpsPct
 			if pct >= 100 {
@@ -653,27 +653,27 @@ func (p *DevicePlugin) Allocate(
 				car.Mounts = append(car.Mounts, &pluginapi.Mount{
 					HostPath: hostDir, ContainerPath: "/tmp", ReadOnly: false,
 				})
-				// [내부 시험] time_stats 파일 발화 → feeder occupancy. 컨테이너
+				// time_stats 파일 발화 → feeder occupancy. 컨테이너
 				// /tmp/feed.log = 호스트 <blessSockDir>/<devID>/feed.log
 				// (bless_feeder.go 가 등록하는 log 경로와 일치).
 				car.Envs["BLESS_STATS_LOG"] = "/tmp/feed.log"
-				// [내부 시험] 워크로드 클래스 선언(파드 env KRAKEN_WORKLOAD_CLASS) →
+				// 워크로드 클래스 선언(파드 env KRAKEN_WORKLOAD_CLASS) →
 				// /tmp/class = 호스트 <blessSockDir>/<devID>/class. wirer 쌍 판정용.
 				car.Envs["BLESS_CLASS_LOG"] = "/tmp/class"
 			}
 		}
 
-		// [내부 시험] CUPTI 커널 관측 주입 (--tracer-so + --cupti-dir 지정 시만).
+		// CUPTI 커널 관측 주입 (--tracer-so + --cupti-dir 지정 시만).
 		//   libbless 와 같은 hostPath 방식. HostPath==ContainerPath 라 컨테이너
 		//   내부 경로를 하드코딩하지 않는다(libbless 주입과 동일 규약).
 		//
-		//   LD_PRELOAD 순서 = libbless → libcupti → tracer (내부 시험 2-A 실측 근거).
+		//   LD_PRELOAD 순서 = libbless → libcupti → tracer.
 		//   libbless 를 앞에 두는 이유: 기존 경로의 심볼 우선순위를 바꾸지 않는다
 		//   (tracer 는 심볼 인터포지션이 아니라 CUPTI 콜백이라 순서 무관하지만,
 		//   무관함을 근거로 **기존 항목을 뒤로 밀지 않는다**).
 		//
 		//   ⚠️ tracer 를 LD_PRELOAD 로 걸면 컨테이너의 모든 프로세스에 적재된다.
-		//      내부 시험 1-A: `ldd`(로더 추적 모드)는 이 상태에서 행(hang)한다.
+		//      시험: `ldd`(로더 추적 모드)는 이 상태에서 행(hang)한다.
 		//      워크로드 경로(sh/python/CUDA)는 정상이나, 진단용 ldd 는 쓸 수 없다.
 		if p.tracerSO != "" && p.cuptiDir != "" {
 			cupti := filepath.Join(p.cuptiDir, "libcupti.so.12")
@@ -687,8 +687,8 @@ func (p *DevicePlugin) Allocate(
 				&pluginapi.Mount{HostPath: p.cuptiDir, ContainerPath: p.cuptiDir, ReadOnly: true})
 			// 수집 파일은 libbless 소켓 디렉토리(컨테이너 /tmp)와 같은 자리로 —
 			// 호스트에서 <blessSockDir>/<devID>/trace.txt 로 읽힌다.
-			// blessSockDir 이 비면 갈 곳이 없다 → main.go 가 기동 시 거부한다(T-5).
-			// ★"%p" = pid 치환(내부 시험). LD_PRELOAD 는 컨테이너의 모든
+			// blessSockDir 이 비면 갈 곳이 없다 → main.go 가 기동 시 거부한다.
+			// "%p" = pid 치환. LD_PRELOAD 는 컨테이너의 모든
 			//   프로세스에 걸리고 tracer 는 KTRACE_OUT 을 "w" 로 연다 —
 			//   같은 경로면 마지막 프로세스(예: 파드 command 의 `cat`)가
 			//   수집분을 길이 0 으로 잘라낸다. 프로세스마다 파일을 분리한다.
@@ -698,11 +698,11 @@ func (p *DevicePlugin) Allocate(
 			car.Envs["KRAKEN_TRACE"] = "1"
 		}
 
-		// [내부 시험 3-B] 종료 감지 자동 등록 — KRAKEN_BOOSTER=1 일 때만.
+		// 종료 감지 자동 등록 — KRAKEN_BOOSTER=1 일 때만.
 		//   지금까지 Booster 는 수동 POST 로만 등록됐고 그래서 actions=0 이었다
-		//   (내부 시험 §4-3). 파드 생명주기에 엮는다: 여기서 등록, watcher 의
+		//  파드 생명주기에 엮는다: 여기서 등록, watcher 의
 		//   deregister 경로에서 해제.
-		//   ★pid 는 보내지 않는다(0) — Allocate 시점엔 워크로드가 없고, 소켓명의
+		//   pid 는 보내지 않는다(0) — Allocate 시점엔 워크로드가 없고, 소켓명의
 		//     pid 는 컨테이너 pid 이며, MPS 하 nvidia-smi 의 pid 는 MPS 서버다.
 		//     대신 libbless 제어 소켓 glob 을 생존 신호로 준다.
 		if p.boosterRegister && p.controller != nil && gpu.UUID != "" {
@@ -718,17 +718,17 @@ func (p *DevicePlugin) Allocate(
 			}
 		}
 
-		// [내부 시험] 빠른 종료 주입 (--fast-teardown-dir 지정 시만).
+		// 빠른 종료 주입 (--fast-teardown-dir 지정 시만).
 		//   파이썬은 기동 시 sys.path 의 sitecustomize 를 자동 import 한다.
 		//   그 디렉터리를 PYTHONPATH 로 얹으면 워크로드를 한 줄도 고치지 않고
-		//   종료 경로를 바꿀 수 있다(내부 시험). 지금까지 이 주입은 **측정 하네스에만**
-		//   있었고 라이브 경로에는 없었다(내부 시험 §2-A) — 그것을 여기로 옮긴다.
+		//   종료 경로를 바꿀 수 있다. 지금까지 이 주입은 **측정 하네스에만**
+		//   있었고 라이브 경로에는 없었다 — 그것을 여기로 옮긴다.
 		//   HostPath == ContainerPath 규약은 libbless·tracer 와 같다.
 		//
 		//   ⚠️ PYTHONPATH 는 **덮어쓰기**다. Allocate 는 파드의 기존 env 를 읽을 수
 		//      없으므로, 파드가 PYTHONPATH 를 직접 쓰고 있으면 충돌한다.
-		//      libcupti 를 LD_PRELOAD 로 실어 LD_LIBRARY_PATH 를 피한 것(내부 시험)과
-		//      달리 파이썬에는 대체 경로가 없다. 병합 순서는 §2-A 에서 실측했다.
+		//      libcupti 를 LD_PRELOAD 로 실어 LD_LIBRARY_PATH 를 피한 것과
+		//      달리 파이썬에는 대체 경로가 없다. 병합 순서는 에서 실측했다.
 		if p.fastTeardownDir != "" {
 			car.Envs["PYTHONPATH"] = p.fastTeardownDir
 			car.Envs["BLESS_FAST_TEARDOWN"] = "1"

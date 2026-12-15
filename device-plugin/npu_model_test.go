@@ -1,6 +1,6 @@
 package main
 
-// npu_model_test.go — 내부 시험: PE 풀 분할·모델별 리소스·이중계상 방지.
+// npu_model_test.go — 시험: PE 풀 분할·모델별 리소스·이중계상 방지.
 
 import (
 	"os"
@@ -33,7 +33,7 @@ func TestExcludeProxyPE(t *testing.T) {
 	if _, ok := p.devices["keti-npu0-pe1"]; !ok {
 		t.Fatalf("pe1 이 직접 풀에 있어야 함: %v", p.devices)
 	}
-	// ★이중계상 금지: 제외된 pe0 은 직접 풀 device 목록에 없어야 한다.
+	// 이중계상 금지: 제외된 pe0 은 직접 풀 device 목록에 없어야 한다.
 	if _, ok := p.devices["keti-npu0-pe0"]; ok {
 		t.Fatal("프록시 PE 가 직접 풀에도 광고됨 — 이중계상")
 	}

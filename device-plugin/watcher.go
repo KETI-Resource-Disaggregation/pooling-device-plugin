@@ -59,33 +59,33 @@ func (e *podDeviceEntry) allDeviceIDs() []string {
 type PodWatcher struct {
 	resourceName string
 	controller   *ControllerClient
-	// isRegistered/forget: plugin 의 allocations 조회 콜백 (내부 시험 —
+	// isRegistered/forget: plugin 의 allocations 조회 콜백 (시험 —
 	// 등록에 실제 사용된 canonical ID 로만 deregister). nil 이면 폴백 경로.
 	isRegistered  func(string) bool
-	listAllocated func(time.Duration) []string // [내부 시험] 재조정 루프 입력(유예 경과분만)
+	listAllocated func(time.Duration) []string // 재조정 루프 입력(유예 경과분만)
 	forget        func(string)
-	// [내부 시험] Booster 자동 등록이 켜졌을 때만 해제 호출을 낸다.
+	// Booster 자동 등록이 켜졌을 때만 해제 호출을 낸다.
 	booster       bool
 	k8sClient     kubernetes.Interface
 
-	// [내부 시험 R-1] class 선기록용 — plugin 의 bless 소켓 디렉터리.
+	// class 선기록용 — plugin 의 bless 소켓 디렉터리.
 	//   비어 있으면 선기록을 하지 않는다(기존 동작).
 	blessSockDir string
 	classPending map[string]string // podUID → class (매핑 대기 중, 5초 틱에서 재시도)
-	// [내부 시험 4-B] podUID → "<ns>/<name>/<container>". class 와 같은 이유로
+	// podUID → "<ns>/<name>/<container>". class 와 같은 이유로
 	//   대기열이 필요하다 — Allocate 직후에는 kubelet 체크포인트에 devID 매핑이
 	//   아직 없어서 곧바로 못 쓴다(실측: podref 0개). 5초 틱에서 재시도한다.
 	podrefPending map[string]string
-	// [내부 시험 3부] devID → 그 class 파일을 마지막으로 쓴 podUID(세대 식별자).
-	//   ★삭제가 devID 기준이라 세대 구분이 없었다: 파드 종료 이벤트는 지연되므로,
+	// devID → 그 class 파일을 마지막으로 쓴 podUID(세대 식별자).
+	//   삭제가 devID 기준이라 세대 구분이 없었다: 파드 종료 이벤트는 지연되므로,
 	//     같은 devID 를 이미 받은 **새 파드의 선기록을 뒤늦게 지운다**
-	//     (내부 시험 실측 11건 — 선기록 44초 뒤 "class 미도착" 경고).
+	//     (시험 실측 11건 — 선기록 44초 뒤 "class 미도착" 경고).
 	//   소유자가 일치할 때만 지운다. 파드 UID 는 K8s 가 보장하는 고유값이라
 	//   별도 세대 카운터가 필요 없다.
 	classOwner map[string]string
 	classMu      sync.Mutex
 
-	// [내부 시험 3부] SliceCreated 발행 여부 (podUID 기준). 로컬 중복 방지용 —
+	// SliceCreated 발행 여부 (podUID 기준). 로컬 중복 방지용 —
 	//   플러그인 재기동으로 이 맵이 비어도 이벤트의 결정적 이름
 	//   (kraken-slice-created-<podUID>)이 API 409 로 걸러 멱등이다.
 	sliceCreatedSent map[string]bool
@@ -94,12 +94,12 @@ type PodWatcher struct {
 	podToDevices   map[string][]string
 	podToDevicesMu sync.Mutex
 
-	// NPU 모델 슬롯 추적 (내부 시험): checkpoint 의 ResourceName 으로 식별 —
+	// NPU 모델 슬롯 추적: checkpoint 의 ResourceName 으로 식별 —
 	// 디바이스 노드가 없어도 슬롯 ID 가 checkpoint 에 남으므로 GPU 와 동일
 	// 메커니즘으로 소멸 감지가 가능하다 (Phase 0-3 확인).
 	npuResource string       // 예: keti.io/npu-resnet50 ("" = 비활성, 첫 모델)
 	npuCleanup  func(string) // canonical 슬롯 테넌트 정리 콜백 (첫 모델)
-	// 내부 시험 다중 모델: 리소스명 → 정리 콜백. 슬롯 ID 접두가 PE·모델을 담아
+	// 시험 다중 모델: 리소스명 → 정리 콜백. 슬롯 ID 접두가 PE·모델을 담아
 	// 유일하므로 podToNpuSlots 는 모델 구분 없이 공유해도 충돌하지 않는다.
 	npuCleanups   map[string]func(string)
 	podToNpuSlots map[string][]string
@@ -141,7 +141,7 @@ func NewPodWatcher(resourceName string, ctrl *ControllerClient, kubeconfig strin
 func (w *PodWatcher) Start() {
 	go w.runCheckpointSync()
 	go w.runPodEventWatch()
-	go w.runReconcile() // [내부 시험 Part D] 고아 슬롯 회수
+	go w.runReconcile() // 고아 슬롯 회수
 }
 
 // Stop signals both goroutines to exit.
@@ -153,7 +153,7 @@ func (w *PodWatcher) Stop() {
 // the podUID → deviceIDs mapping.  The checkpoint is the authoritative source
 // for which pod was assigned which physical device slice.
 func (w *PodWatcher) runCheckpointSync() {
-	// [내부 시험] 15s → 5s. 체크포인트는 로컬 파일 읽기라 저렴하고,
+	// 15s → 5s. 체크포인트는 로컬 파일 읽기라 저렴하고,
 	//   맵이 신선할수록 재조정 오판 위험이 준다.
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -167,7 +167,7 @@ func (w *PodWatcher) runCheckpointSync() {
 			return
 		case <-ticker.C:
 			w.syncCheckpoint()
-			w.retryPendingClasses() // [내부 시험 R-1]
+			w.retryPendingClasses()
 		}
 	}
 }
@@ -197,7 +197,7 @@ func (w *PodWatcher) syncCheckpoint() {
 			fresh[entry.PodUID] = append(fresh[entry.PodUID], entry.allDeviceIDs()...)
 			continue
 		}
-		// 내부 시험: 등록된 NPU 모델 리소스 전부 추적 (단일 모델이면 종전과 동일).
+		// 시험: 등록된 NPU 모델 리소스 전부 추적 (단일 모델이면 종전과 동일).
 		if w.npuResourceTracked(entry.ResourceName) {
 			freshNpu[entry.PodUID] = append(freshNpu[entry.PodUID],
 				entry.allDeviceIDs()...)
@@ -256,14 +256,14 @@ func (w *PodWatcher) watchOnce() error {
 			if !ok {
 				continue
 			}
-			// [내부 시험 R-1] ★class 선기록 — libbless init 을 기다리지 않는다.
-			//   근본 원인(내부 시험): libbless init 이 첫 CUDA 호출 시점에 일어나므로
+			// class 선기록 — libbless init 을 기다리지 않는다.
+			//   근본 원인: libbless init 이 첫 CUDA 호출 시점에 일어나므로
 			//   소켓도 class 도 그때 생긴다. 콜드 스타트에서 20초 가까이 걸려
 			//   짝짓기 관측 창(~22초)을 넘겼다. plugin 은 파드 env 를 즉시 볼 수 있으므로
 			//   여기서 미리 써두면 경합 자체가 사라진다.
 			if event.Type == watch.Added || event.Type == watch.Modified {
 				w.writeClassForPod(pod)
-				w.writePodRefForPod(pod)   // [내부 시험 4-B]
+				w.writePodRefForPod(pod)
 			}
 			if event.Type != watch.Modified && event.Type != watch.Deleted {
 				continue
@@ -276,7 +276,7 @@ func (w *PodWatcher) watchOnce() error {
 }
 
 // retryPendingClasses re-attempts pre-writes whose device mapping was not yet
-// in the kubelet checkpoint. Called from the 5s checkpoint sync tick. [내부 시험 R-1]
+// in the kubelet checkpoint. Called from the 5s checkpoint sync tick. 
 func (w *PodWatcher) retryPendingClasses() {
 	if w.blessSockDir == "" {
 		return
@@ -304,7 +304,7 @@ func (w *PodWatcher) retryPendingClasses() {
 		delete(w.classPending, uid)
 		w.classMu.Unlock()
 	}
-	// [내부 시험 4-B] podref 도 같은 틱에서 재시도한다
+	// podref 도 같은 틱에서 재시도한다
 	w.classMu.Lock()
 	pref := make(map[string]string, len(w.podrefPending))
 	for k, v := range w.podrefPending {
@@ -324,7 +324,7 @@ func (w *PodWatcher) retryPendingClasses() {
 		w.classMu.Lock()
 		delete(w.podrefPending, uid)
 		w.classMu.Unlock()
-		// [내부 시험 3부] 대기열 경유로 매핑이 선 경우도 같은 지점 — ref 는
+		// 대기열 경유로 매핑이 선 경우도 같은 지점 — ref 는
 		// "<ns>/<name>/<container>" (writePodRefForPod 가 만든 형식).
 		if parts := strings.SplitN(ref, "/", 3); len(parts) == 3 {
 			w.emitSliceEvent("SliceCreated", parts[0], parts[1], uid, devs)
@@ -333,11 +333,11 @@ func (w *PodWatcher) retryPendingClasses() {
 }
 
 // SetBlessSockDir wires the plugin's socket dir so the watcher can pre-write
-// the workload class file. [내부 시험 R-1]
+// the workload class file. 
 func (w *PodWatcher) SetBlessSockDir(dir string) { w.blessSockDir = dir }
 
 // emitSliceEvent posts SliceCreated/SliceDestroyed through the controller's
-// mode_event route (내부 시험 3부 — A-4: involvedObject=Pod). 발행은 비동기이고
+// mode_event route (A-4: involvedObject=Pod). 발행은 비동기이고
 // 실패는 로그만 남긴다 — Allocate·해제 흐름을 막지 않는다.
 //   created 는 podUID 로컬 중복 방지 + 서버 쪽 결정적 이름(409)의 이중 방어,
 //   destroyed 는 deregisterForPod 가 파드당 1회만 도달하므로(매핑 삭제 후 조기
@@ -364,18 +364,18 @@ func (w *PodWatcher) emitSliceEvent(kind, ns, name, uid string, devs []string) {
 	go func() {
 		if err := w.controller.SliceEvent(kind, tenant, ns, name, uid, detail); err != nil {
 			log.Printf("[watcher][경고] %s 발행 실패 pod=%s/%s: %v — "+
-				"제어·해제에는 영향 없음 (T-5: 조용히 넘기지 않음)",
+				"제어·해제에는 영향 없음 (조용히 넘기지 않음)",
 				kind, ns, name, err)
 		}
 	}()
 }
 
 // writeClassForPod pre-writes <sockDir>/<devID>/class from the pod's
-// KRAKEN_WORKLOAD_CLASS env. [내부 시험 R-1]
+// KRAKEN_WORKLOAD_CLASS env. 
 //
-//   ★libbless 도 init 시 같은 파일을 쓴다. 두 값은 **같은 env 에서 오므로 동일**하다.
+//   libbless 도 init 시 같은 파일을 쓴다. 두 값은 **같은 env 에서 오므로 동일**하다.
 //     따라서 덮어써도 무해하며, 늦게 쓰는 쪽(libbless)이 이겨도 값이 바뀌지 않는다.
-//   ★env 가 없는 파드는 아무 것도 쓰지 않는다 — 기존처럼 미선언(= strict) 으로 남는다.
+//   env 가 없는 파드는 아무 것도 쓰지 않는다 — 기존처럼 미선언(= strict) 으로 남는다.
 func (w *PodWatcher) writeClassForPod(pod *corev1.Pod) {
 	if w.blessSockDir == "" {
 		return
@@ -415,8 +415,8 @@ func (w *PodWatcher) writeClassForPod(pod *corev1.Pod) {
 }
 
 // writePodRefForPod pre-writes <sockDir>/<devID>/podref = "<ns>/<name>/<container>".
-// [내부 시험 4-B] libbless 는 통계 일부를 **stderr 에만** 낸다(mem/ctx/queue/syscall/sm) —
-//   컨테이너 안이라 컨트롤러가 못 읽는다(내부 시험 §3-A). 컨테이너 런타임이 stderr 을
+// libbless 는 통계 일부를 **stderr 에만** 낸다(mem/ctx/queue/syscall/sm) —
+//   컨테이너 안이라 컨트롤러가 못 읽는다. 컨테이너 런타임이 stderr 을
 //   잡으므로 **K8s 로그 API로 읽으면 libbless 를 고치지 않고 확보된다.**
 //   그러려면 컨트롤러가 devID → 파드를 알아야 하는데, 그 매핑은 여기(watcher)에만 있다.
 //   class 선기록과 **같은 파일 패턴**을 쓴다 — 새 통신 경로를 만들지 않는다.
@@ -453,14 +453,14 @@ func (w *PodWatcher) writePodRefForPod(pod *corev1.Pod) {
 	for _, devID := range devs {
 		w.writePodRefFile(devID, ref)
 	}
-	// [내부 시험 3부] 파드↔디바이스 매핑이 선 시점 = 슬라이스가 파드에 귀속된 시점.
+	// 파드↔디바이스 매핑이 선 시점 = 슬라이스가 파드에 귀속된 시점.
 	//   Allocate 자체에는 파드 정체가 없어(디바이스 플러그인 API 한계) 여기서 낸다.
 	w.emitSliceEvent("SliceCreated", pod.Namespace, pod.Name, uid, devs)
 }
 
-// writePodRefFile writes one <sockDir>/<devID>/podref. [내부 시험 4-B]
+// writePodRefFile writes one <sockDir>/<devID>/podref. 
 //   class 선기록과 같은 이유로 **내용이 다르면 다시 쓴다** — devID 는 파드가 끝나면
-//   풀에 돌아가 다음 파드가 같은 ID 를 받는다(내부 시험 R-1 실사고).
+//   풀에 돌아가 다음 파드가 같은 ID 를 받는다(실사고).
 func (w *PodWatcher) writePodRefFile(devID, ref string) {
 	dir := filepath.Join(w.blessSockDir, devID)
 	f := filepath.Join(dir, "podref")
@@ -473,7 +473,7 @@ func (w *PodWatcher) writePodRefFile(devID, ref string) {
 		return
 	}
 	if err := os.WriteFile(f, []byte(ref+"\n"), 0o666); err != nil {
-		// [내부 시험 T-5] 조용한 폴백 금지
+		// 조용한 폴백 금지
 		log.Printf("[watcher][경고] podref 기록 실패 %s: %v — "+
 			"stderr 신호 수집이 이 테넌트에서 비활성된다", f, err)
 		return
@@ -481,9 +481,9 @@ func (w *PodWatcher) writePodRefFile(devID, ref string) {
 	log.Printf("[watcher] podref 선기록: %s → %s", devID, ref)
 }
 
-// writeClassFile writes one <sockDir>/<devID>/class file. [내부 시험 R-1]
+// writeClassFile writes one <sockDir>/<devID>/class file. 
 //
-//   ★중복 쓰기 방지를 devID 단위로 걸면 안 된다. devID 는 파드가 끝나면 풀에 돌아가
+//   중복 쓰기 방지를 devID 단위로 걸면 안 된다. devID 는 파드가 끝나면 풀에 돌아가
 //     다음 파드가 **같은 ID 를 다시 받는다**. 한 번 썼다고 건너뛰면 이전 회차의 class 가
 //     그대로 남아 반대 성격으로 오판된다(실측: 회차 2에서 시간 축 비 5.89, relaxed 실패).
 //     그래서 내용이 다르면 다시 쓴다 — 파일 쓰기는 값싸고 멱등하다.
@@ -500,7 +500,7 @@ func (w *PodWatcher) writeClassFile(devID, cls, who string) {
 	}
 	f := filepath.Join(dir, "class")
 	if err := os.WriteFile(f, []byte(cls+"\n"), 0o666); err != nil {
-		// [내부 시험 T-5] 조용한 폴백 금지
+		// 조용한 폴백 금지
 		log.Printf("[watcher][경고] class 선기록 실패 %s: %v — "+
 			"libbless init 을 기다리는 기존 경로로 폴백된다", f, err)
 		return
@@ -528,7 +528,7 @@ func isPodTerminated(pod *corev1.Pod) bool {
 }
 
 // SetRegistryLookup wires the plugin's allocation map into the watcher so
-// deregisterForPod can target only canonical(등록된) IDs (내부 시험 근본 수정).
+// deregisterForPod can target only canonical(등록된) IDs (근본 수정).
 func (w *PodWatcher) SetRegistryLookup(isRegistered func(string) bool,
 	forget func(string)) {
 	w.isRegistered = isRegistered
@@ -536,14 +536,14 @@ func (w *PodWatcher) SetRegistryLookup(isRegistered func(string) bool,
 }
 
 // SetAllocatedLister wires the plugin's full allocation snapshot into the watcher.
-// [내부 시험 Part D] 재조정 루프의 입력 — 이것이 없으면 루프는 동작하지 않는다(무해).
+// 재조정 루프의 입력 — 이것이 없으면 루프는 동작하지 않는다(무해).
 func (w *PodWatcher) SetAllocatedLister(list func(time.Duration) []string) {
 	w.listAllocated = list
 }
 
-// SetNPUWatch enables NPU model-slot tracking (내부 시험).
-// cleanup 은 canonical 슬롯 ID 1건만 받는다 (내부 시험 위생 — N-1 노이즈 금지).
-// 내부 시험: 다중 모델 — 모델별로 반복 호출하면 리소스별 정리 콜백이 누적된다
+// SetNPUWatch enables NPU model-slot tracking.
+// cleanup 은 canonical 슬롯 ID 1건만 받는다 (위생 — N-1 노이즈 금지).
+// 시험: 다중 모델 — 모델별로 반복 호출하면 리소스별 정리 콜백이 누적된다
 // (npuResource/npuCleanup 단일 필드는 첫 호출 값으로 유지 = 하위호환).
 func (w *PodWatcher) SetNPUWatch(resource string, cleanup func(string)) {
 	if w.npuCleanups == nil {
@@ -557,7 +557,7 @@ func (w *PodWatcher) SetNPUWatch(resource string, cleanup func(string)) {
 }
 
 // npuResourceTracked reports whether the checkpoint entry belongs to any
-// registered NPU model resource (내부 시험 다중 모델).
+// registered NPU model resource (다중 모델).
 func (w *PodWatcher) npuResourceTracked(resource string) bool {
 	if resource == "" {
 		return false
@@ -571,7 +571,7 @@ func (w *PodWatcher) npuResourceTracked(resource string) bool {
 // deregisterForPod looks up the device IDs assigned to the pod in the
 // checkpoint and calls the controller to free each slice.
 // podWantsOurResource reports whether the pod actually requested the resource we manage.
-// [내부 시험] NPU·CDI 등 우리 리소스와 무관한 파드까지 경고를 찍으면 노이즈가 된다.
+// NPU·CDI 등 우리 리소스와 무관한 파드까지 경고를 찍으면 노이즈가 된다.
 func (w *PodWatcher) podWantsOurResource(pod *corev1.Pod) bool {
 	for i := range pod.Spec.Containers {
 		for name := range pod.Spec.Containers[i].Resources.Limits {
@@ -584,7 +584,7 @@ func (w *PodWatcher) podWantsOurResource(pod *corev1.Pod) bool {
 }
 
 func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
-	// NPU 모델 슬롯 정리 (내부 시험) — canonical(정렬 최솟값) 1건만.
+	// NPU 모델 슬롯 정리 — canonical(정렬 최솟값) 1건만.
 	w.podToDevicesMu.Lock()
 	slots, hasNpu := w.podToNpuSlots[string(pod.UID)]
 	npuRes := w.podToNpuRes[string(pod.UID)]
@@ -594,7 +594,7 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 	}
 	w.podToDevicesMu.Unlock()
 	if hasNpu && len(slots) > 0 {
-		// 내부 시험: 그 파드가 쓴 모델 리소스의 콜백으로 라우팅 (미상이면 첫 모델).
+		// 시험: 그 파드가 쓴 모델 리소스의 콜백으로 라우팅 (미상이면 첫 모델).
 		cleanup := w.npuCleanup
 		if cb, ok := w.npuCleanups[npuRes]; ok && cb != nil {
 			cleanup = cb
@@ -611,9 +611,9 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 	devices, ok := w.podToDevices[string(pod.UID)]
 	w.podToDevicesMu.Unlock()
 	if !ok {
-		// [내부 시험 Part D] ★구 동작은 여기서 로그 없이 return 했다 → SHM 슬롯 영구 누수.
+		// 구 동작은 여기서 로그 없이 return 했다 → SHM 슬롯 영구 누수.
 		//   15초 체크포인트 재구축이 파드 종료 이벤트보다 먼저 돌면 매핑이 사라진다
-		//   (--force 삭제에서 특히 잦다, 내부 시험 §9). 조용히 넘기지 않고 폴백한다:
+		//   (force 삭제에서 특히 잦다). 조용히 넘기지 않고 폴백한다:
 		//   체크포인트를 즉시 다시 읽어 이 파드의 ID 를 찾는다. 그래도 없으면 경고만 남기고
 		//   재조정 루프(runReconcile)가 나중에 회수한다.
 		w.syncCheckpoint()
@@ -630,13 +630,13 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 		log.Printf("[watcher] 매핑 폴백 성공 (pod=%s/%s, %d개 ID)",
 			pod.Namespace, pod.Name, len(devices))
 	}
-	// [내부 시험 R-1] devID 는 재사용된다 — 죽은 파드의 class 를 남기면 다음 파드가
+	// devID 는 재사용된다 — 죽은 파드의 class 를 남기면 다음 파드가
 	//   반대 성격으로 오판된다(실측: class 미선언 시간 축 파드가 memory 로 판정, 비 5.89).
-	//   ★대안(파드 시작 시 미선언 파드가 지우기)을 시험했으나 6축 5회에서 0/5 로
+	//   대안(파드 시작 시 미선언 파드가 지우기)을 시험했으나 6축 5회에서 0/5 로
 	//     후퇴했다(raw/r1_5rounds_final.txt). 검증된 이 경로를 유지한다.
 	if w.blessSockDir != "" {
 		for _, devID := range devices {
-			// [내부 시험 3부] 소유자가 이 파드일 때만 지운다. 이미 다음 파드가
+			// 소유자가 이 파드일 때만 지운다. 이미 다음 파드가
 			//   선기록했다면(종료 이벤트 지연) 그 기록을 보존한다.
 			w.classMu.Lock()
 			owner := w.classOwner[devID]
@@ -651,10 +651,10 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 				continue
 			}
 			_ = os.Remove(filepath.Join(w.blessSockDir, devID, "class"))
-			// [내부 시험 4-B] podref 도 함께 지운다. 남겨두면 devID 가 풀에 돌아가
+			// podref 도 함께 지운다. 남겨두면 devID 가 풀에 돌아가
 			//   다음 파드가 같은 ID 를 받았을 때 **이전 파드의 로그를 읽는다**
 			//   (실측: decode 회차에서 두 테넌트가 같은 파드를 가리켰다).
-			//   class 와 같은 계열의 devID 재사용 오염(내부 시험 R-1)이다.
+			//   class 와 같은 계열의 devID 재사용 오염이다.
 			_ = os.Remove(filepath.Join(w.blessSockDir, devID, "podref"))
 		}
 	}
@@ -664,9 +664,9 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 	delete(w.podToDevices, string(pod.UID))
 	w.podToDevicesMu.Unlock()
 
-	// 내부 시험 근본 수정: LSU 모드는 파드당 N개 device ID 중 1개(canonical)만
+	// 시험 근본 수정: LSU 모드는 파드당 N개 device ID 중 1개(canonical)만
 	// 등록된다. plugin allocations 조회로 그 ID만 선별 — N-1건의 404 시도
-	// (내부 시험 의 88건 노이즈)를 원천 제거. plugin 재시작 등으로 조회가 비면
+	// (의 88건 노이즈)를 원천 제거. plugin 재시작 등으로 조회가 비면
 	// 전체 ID 폴백하되, 404(ErrTenantNotFound)는 정상 흐름으로 조용히 처리.
 	targets := devices
 	fallback := true
@@ -708,16 +708,16 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 		}
 	}
 
-	// [내부 시험 3부] 슬라이스 소멸 이벤트 — 파드 종료·점유 해제 시점.
+	// 슬라이스 소멸 이벤트 — 파드 종료·점유 해제 시점.
 	//   deregisterForPod 는 매핑 삭제 후 재진입 시 조기 반환하므로 파드당 1회다.
-	//   (재조정 루프의 고아 회수는 파드 정체가 없어 이벤트를 내지 않는다 — report 기록)
+	//   (재조정 루프의 고아 회수는 파드 정체가 없어 이벤트를 내지 않는다)
 	w.emitSliceEvent("SliceDestroyed", pod.Namespace, pod.Name, string(pod.UID), devices)
 }
 
-// LivePodUIDs lists non-terminated pods on this node (내부 시험 — 복원 필터).
+// LivePodUIDs lists non-terminated pods on this node (복원 필터).
 // runReconcile periodically reclaims orphaned controller slots.
 //
-// [내부 시험 Part D] 왜 필요한가 (내부 시험 §9 실측):
+// 왜 필요한가:
 //   SHM 테넌트 슬롯은 MAX_TENANTS=8 로 유한하다. 반납은 파드 종료 이벤트에만 의존하는데,
 //   ① 15초 체크포인트 재구축이 종료 이벤트보다 먼저 돌거나 ② API 서버가 잠깐 끊기면
 //   매핑이 사라져 반납이 누락된다. 그러면 8회 할당만에 **노드의 모든 GPU 파드가
@@ -733,7 +733,7 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 //   · 회수는 로그를 남긴다 — 조용한 회수는 조용한 누수만큼 나쁘다.
 // reconcileGrace — 이보다 최근에 할당된 슬롯은 재조정 대상에서 제외한다.
 //
-// [내부 시험] 값 선정 근거(실측):
+// 값 선정 근거(실측):
 //   · 유예 0   → 할당 2초 만에 살아있는 슬롯을 회수했다(axis 시간축·relaxed 축 FAIL). 치명적.
 //   · 유예 60s → 오회수는 없으나 MAX_TENANTS=8 이라 빠른 turnover(5s 주기)에서 8회만에 고갈(3/12 실패).
 //   → reconcileOnce 가 매번 체크포인트를 **즉시 재조회**하므로 긴 유예는 불필요하다.
@@ -757,13 +757,13 @@ func (w *PodWatcher) runReconcile() {
 }
 
 // sweepPrewrites removes stale class/podref files for devIDs no live pod holds.
-//   ★소켓 파일(*.sock)은 건드리지 않는다 — 죽은 소켓은 feeder 의 sockAlive() 활성
-//     검사가 담당한다(내부 시험). 두 곳에서 같은 것을 관리하면 경합이 난다.
-// boosterForget removes a tenant from the Turnaround Booster (내부 시험).
+//   소켓 파일(*.sock)은 건드리지 않는다 — 죽은 소켓은 feeder 의 sockAlive() 활성
+//     검사가 담당한다. 두 곳에서 같은 것을 관리하면 경합이 난다.
+// boosterForget removes a tenant from the Turnaround Booster.
 //
-//	★해제를 빠뜨리면 devID 가 재사용됐을 때 **이전 파드의 생존 신호 경로**로
+//	해제를 빠뜨리면 devID 가 재사용됐을 때 **이전 파드의 생존 신호 경로**로
 //	  판정한다. class·podref 가 종료 시 삭제를 두는 것과 같은 이유다
-//	  (T-7 — 내부 시험 §5-4 에서 이 삭제를 빠뜨려 사고가 났다).
+//	  (에서 이 삭제를 빠뜨려 사고가 났다).
 func (w *PodWatcher) boosterForget(deviceID string) {
 	if !w.booster || w.controller == nil {
 		return
@@ -818,7 +818,7 @@ func (w *PodWatcher) reconcileOnce() {
 		// 조회 실패 → 판단 보류. 실패를 "파드 없음"으로 오판하면 살아있는 슬롯을 죽인다.
 		return
 	}
-	// [내부 시험] 15초 주기를 기다리지 않고 즉시 최신화 — stale 맵으로 판정하면 오판한다.
+	// 15초 주기를 기다리지 않고 즉시 최신화 — stale 맵으로 판정하면 오판한다.
 	w.syncCheckpoint()
 	// live 파드가 점유 중인 device ID 집합 (체크포인트 기준)
 	inUse := make(map[string]bool)
@@ -833,19 +833,19 @@ func (w *PodWatcher) reconcileOnce() {
 	w.podToDevicesMu.Unlock()
 
 	var orphans []string
-	// [내부 시험] ★유예: 체크포인트 주기(15s)보다 넉넉히 크게. 갓 할당된 슬롯을 건드리지 않는다.
+	// 유예: 체크포인트 주기(15s)보다 넉넉히 크게. 갓 할당된 슬롯을 건드리지 않는다.
 	for _, id := range w.listAllocated(reconcileGrace) {
 		if !inUse[id] {
 			orphans = append(orphans, id)
 		}
 	}
-	// [내부 시험 4부] 선기록 파일 정리. 파드를 --force 로 지우면 종료 이벤트 경로를
+	// 선기록 파일 정리. 파드를 --force 로 지우면 종료 이벤트 경로를
 	//   타지 않아 class/podref 가 남는다(실측: class 177개, podref 159개).
-	//   ★안전장치 둘 — 유래를 함께 적는다(T-7):
+	//   안전장치 둘 — 유래를 함께 적는다:
 	//     ① live 조회 실패면 이 함수가 위에서 이미 return 한다. 실패를 "파드 없음"으로
 	//        읽고 전량 삭제하면 **살아있는 파드의 class 가 사라진다.** libbless 는 init
 	//        때 한 번만 쓰므로 복구되지 않고, 짝짓기가 strict 로 무너진다
-	//        (내부 시험 R-1 이 실사고로 얻은 것과 같은 결과).
+	//        (이 실사고로 얻은 것과 같은 결과).
 	//     ② mtime 유예 — 갓 할당된 devID 의 선기록을 지우면 같은 사고가 난다.
 	//        reconcileGrace 를 그대로 쓴다(새 상수를 만들지 않는다).
 	w.sweepPrewrites(inUse)
@@ -909,7 +909,7 @@ func buildRestConfig(kubeconfig string) (*rest.Config, error) {
 	return cfg, nil
 }
 
-// rngdWarnOnceLike — 같은 사유는 1회만 (내부 시험 T-5). rngd 쪽 헬퍼와 같은 형태이나
+// rngdWarnOnceLike — 같은 사유는 1회만. rngd 쪽 헬퍼와 같은 형태이나
 //   패키지 내 중복 선언을 피하려 별도 이름을 쓴다.
 var watcherWarned sync.Map
 

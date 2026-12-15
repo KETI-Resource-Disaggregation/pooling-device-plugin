@@ -12,7 +12,7 @@ type GPUInfo struct {
 	Index    int
 	Name     string
 	MemoryMB int64
-	// UUID identifies the GPU for CDI device grant (내부 시험 —
+	// UUID identifies the GPU for CDI device grant (시험 —
 	// "nvidia.com/gpu=<UUID>"). 다중 GPU 에서 =all 과 달리 해당 GPU 만 한정.
 	UUID string
 	// SmCount is populated after querying the KRAKEN controller.

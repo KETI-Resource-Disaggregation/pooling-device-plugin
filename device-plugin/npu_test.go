@@ -1,6 +1,6 @@
 package main
 
-// npu_test.go — NPU 모듈 유닛 테스트 (내부 시험 Phase 1).
+// npu_test.go — NPU 모듈 유닛 테스트 (Phase 1).
 // 가짜 devRoot 로 디스커버리·Allocate 응답 형식을 검증한다 (실장비 불필요).
 
 import (
@@ -12,7 +12,7 @@ import (
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
 
-// fakeWarboy lays out the Warboy device-node set observed on 232 (내부 시험).
+// fakeWarboy lays out the Warboy device-node set observed on gpu-node-01.
 func fakeWarboy(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()

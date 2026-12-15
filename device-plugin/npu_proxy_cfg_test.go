@@ -1,6 +1,6 @@
 package main
 
-// npu_proxy_cfg_test.go — 다중 프록시 구성 파서·검증 (내부 시험).
+// npu_proxy_cfg_test.go — 다중 프록시 구성 파서·검증.
 // GPU/NPU 하드웨어 불필요 (순수 구성 로직).
 
 import (
@@ -59,7 +59,7 @@ func TestResolveMultiModel(t *testing.T) {
 }
 
 func TestResolveRejectsDuplicatePE(t *testing.T) {
-	// ★이중계상 방어: 한 PE 가 두 모델에 지정되면 거부.
+	// 이중계상 방어: 한 PE 가 두 모델에 지정되면 거부.
 	extra := npuProxyList{{Model: "efficientnet_b0", PE: "npu0pe0", Dir: "/d2"}}
 	if _, err := resolveNPUProxies("resnet50", "npu0pe0", defDir, extra); err == nil {
 		t.Fatal("PE 중복인데 통과 — 이중계상 위험")

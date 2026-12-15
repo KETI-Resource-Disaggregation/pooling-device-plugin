@@ -1,21 +1,21 @@
 package main
 
-// npu_model.go — 모델별 NPU 리소스 (내부 시험, 게이트 1(B)+게이트 2(A)).
+// npu_model.go — 모델별 NPU 리소스 (시험, 게이트 1(B)+게이트 2(A)).
 //
 // 프록시 전용 PE(예: npu0pe0)를 `keti.io/npu-<model>` 로 광고한다. 프록시가 PE 의
 // 유일 소유자(상시 기동)이므로 이 리소스의 소비 파드는 디바이스 노드를 받지 않고
-// **프록시 데이터 소켓**(hostPath)을 받아 요청 레벨로 공유한다 (내부 시험).
+// **프록시 데이터 소켓**(hostPath)을 받아 요청 레벨로 공유한다.
 //
-// ★수량 규약 — 슬롯 광고: 프록시 PE 는 다중 테넌트 공유가 목적이므로 수량 1 이
+// 수량 규약 — 슬롯 광고: 프록시 PE 는 다중 테넌트 공유가 목적이므로 수량 1 이
 // 아니라 **슬롯 npuModelSlots(10)개**를 광고한다 (수량 1 이면 파드 1개가 독점해
 // 시분할 자체가 불가). 파드의 슬롯 수 = 시간 몫 표현 (7 슬롯 = duty 0.7 의향) —
-// LSU 비례 배분과 동형. 실제 비율 집행은 controller feeder 등록(내부 시험)이 담당하며
+// LSU 비례 배분과 동형. 실제 비율 집행은 controller feeder 등록이 담당하며
 // 슬롯 수는 스케줄링 힌트·계약 표현이다 (플러그인이 feeder 자동 등록까지 하지는
-// 않음 — v1 범위, report §Phase 1).
+// 않음 — v1 범위,).
 //
 // 이중계상 금지: 이 PE 는 npu.go 의 직접 할당 풀에서 제외된다 (NewNPUPlugin excludePE).
 // fusion: PE 풀이 갈리므로 "수량 2 = fusion" 규약은 모델 리소스에 없음 — 직접 풀도
-// 1 PE 뿐이라 fusion 은 본 구성에서 미지원 (PE 분할과 fusion 은 원래 상충, 내부 시험).
+// 1 PE 뿐이라 fusion 은 본 구성에서 미지원 (PE 분할과 fusion 은 원래 상충).
 
 import (
 	"context"
@@ -49,13 +49,13 @@ type NPUModelPlugin struct {
 
 	resourceName string
 	socketPath   string
-	sockName     string // kubelet Register Endpoint (모델별 — 내부 시험)
+	sockName     string // kubelet Register Endpoint (모델별)
 	deviceIDs    []string
 
-	// 생명주기 자동화 (내부 시험): Allocate → 프록시 admin register + feeder
+	// 생명주기 자동화: Allocate → 프록시 admin register + feeder
 	// register/arm. 실패는 경고만 (Allocate 를 막지 않음 — 파드 기동 우선).
 	controller   *ControllerClient // nil 이면 자동 등록 비활성
-	redistribute bool              // 정책 B opt-in (기본 A=release 만, 내부 시험 Phase 1)
+	redistribute bool              // 정책 B opt-in (기본 A=release 만, Phase 1)
 	allocs       map[string]int    // canonical 슬롯 ID → 슬롯 수 (해제·복원용)
 	allocsMu     sync.Mutex
 
@@ -70,7 +70,7 @@ func NewNPUModelPlugin(model, pe, proxyDir string) *NPUModelPlugin {
 	return newNPUModelPluginSock(model, pe, proxyDir, npuModelSocketName)
 }
 
-// NewNPUModelPluginN prepares the i-th model plugin (내부 시험 다중 모델).
+// NewNPUModelPluginN prepares the i-th model plugin (다중 모델).
 // i==0 은 기존 소켓명을 그대로 써 라이브 교체 시 재등록 노이즈가 없다.
 func NewNPUModelPluginN(model, pe, proxyDir string, i int) *NPUModelPlugin {
 	name := npuModelSocketName
@@ -187,7 +187,7 @@ func (p *NPUModelPlugin) ListAndWatch(
 	return nil
 }
 
-// ── 생명주기 자동화 (내부 시험) ─────────────────────────────────────────────────
+// ── 생명주기 자동화 ─────────────────────────────────────────────────
 
 // adminSend sends a one-way command to the proxy admin socket (UDS DGRAM).
 func (p *NPUModelPlugin) adminSend(msg string) error {
@@ -234,7 +234,7 @@ func (p *NPUModelPlugin) autoRegister(tenant string, slots int) {
 
 // CleanupTenant tears a tenant down: feeder release+deregister + 프록시
 // unregister (+정책 B 면 남은 테넌트 재정규화). 부분 실패는 로그만 —
-// 다음 정리 기회(checkpoint 재동기화)에서 복구 가능 (내부 시험 Phase 3).
+// 다음 정리 기회(checkpoint 재동기화)에서 복구 가능 (Phase 3).
 func (p *NPUModelPlugin) CleanupTenant(tenant string) {
 	if p.controller != nil {
 		if err := p.controller.FeederRelease(tenant); err != nil {
@@ -257,7 +257,7 @@ func (p *NPUModelPlugin) CleanupTenant(tenant string) {
 	log.Printf("[npu-model] 자동 해제: tenant=%s (정책=%s)", tenant,
 		map[bool]string{true: "B 재정규화", false: "A 계약 유지"}[p.redistribute])
 	// 정책 B (opt-in): 빈 몫을 남은 테넌트가 슬롯 비례로 나눔 (Σslots≤10 은
-	// K8s 가 보장하므로 초과 위험 없음 — 내부 시험 Phase 1)
+	// K8s 가 보장하므로 초과 위험 없음 — 시험 Phase 1)
 	if p.redistribute && p.controller != nil && len(remaining) > 0 {
 		tot := 0
 		for _, n := range remaining {
@@ -284,9 +284,9 @@ func (p *NPUModelPlugin) IsSlotRegistered(id string) bool {
 
 // RestoreFromCheckpoint re-registers tenants for pods that already hold our
 // slots (DS 재기동 시 controller/feeder/프록시 상태가 함께 초기화되므로 필수 —
-// 내부 시험 Phase 4-5 영속성). checkpoint 는 kubelet 이 소유한 진실이나 파드 삭제
-// 후 엔트리가 지연 정리될 수 있으므로 ★liveUIDs(현재 노드의 비종료 파드)로
-// 필터한다 — stale 엔트리 재등록이 고아 테넌트를 만드는 것을 차단 (내부 시험
+// 시험 Phase 4-5 영속성). checkpoint 는 kubelet 이 소유한 진실이나 파드 삭제
+// 후 엔트리가 지연 정리될 수 있으므로 liveUIDs(현재 노드의 비종료 파드)로
+// 필터한다 — stale 엔트리 재등록이 고아 테넌트를 만드는 것을 차단 (시험
 // E2E 에서 실측된 결함의 수정).
 func (p *NPUModelPlugin) RestoreFromCheckpoint(path string, liveUIDs map[string]bool) {
 	raw, err := os.ReadFile(path)
@@ -327,7 +327,7 @@ func (p *NPUModelPlugin) modelAllocateOne(ids []string) (map[string]string, []*p
 	}
 	sorted := append([]string(nil), ids...)
 	sort.Strings(sorted)
-	canonical := sorted[0] // 테넌트 ID = canonical 슬롯 (GPU LSU 경로와 동형, 내부 시험 위생)
+	canonical := sorted[0] // 테넌트 ID = canonical 슬롯 (GPU LSU 경로와 동형, 위생)
 	envs := map[string]string{
 		"KETI_NPU_PROXY_MODEL":     p.model,
 		"KETI_NPU_PROXY_PE":        p.pe,
@@ -362,7 +362,7 @@ func (p *NPUModelPlugin) Allocate(
 		log.Printf("[npu-model] Allocate: slots=%d tenant=%s share=%s (proxy=%s)",
 			len(creq.DevicesIds), envs["KETI_NPU_PROXY_TENANT"],
 			envs["KETI_NPU_PROXY_SHARE"], p.pe)
-		// 내부 시험: 슬롯 → feeder 자동 등록 (실패해도 Allocate 는 성공)
+		// 시험: 슬롯 → feeder 자동 등록 (실패해도 Allocate 는 성공)
 		p.autoRegister(envs["KETI_NPU_PROXY_TENANT"], len(creq.DevicesIds))
 	}
 	return resp, nil

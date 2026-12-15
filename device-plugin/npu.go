@@ -1,15 +1,15 @@
 package main
 
-// npu.go — Furiosa Warboy PE 단위 Device Plugin (내부 시험 Phase 1, 설계: 내부 시험 §6 옵션 A).
+// npu.go — Furiosa Warboy PE 단위 Device Plugin (Phase 1, 설계: 옵션 A).
 //
 // 광고: keti.io/npu = PE 단위 device (Warboy 1기 = pe0 + pe1 = 2 devices).
-//   리소스 이름은 기존 keti.io/npu 를 승계한다 (신설 금지 — 삼중광고 방지, 내부 시험).
-// Allocate 부여 세트는 furiosa 공식 플러그인 실측(내부 시험 §2)을 참조 모델로 한다:
+//   리소스 이름은 기존 keti.io/npu 를 승계한다 (신설 금지 — 삼중광고 방지).
+// Allocate 부여 세트는 furiosa 공식 플러그인 실측을 참조 모델로 한다:
 //   PE 노드만이 아니라 npu{i}_mgmt + npu{i}ch0..3 을 동반 부여해야 SDK 가 구동된다.
 // fusion(2-PE 융합, npu0pe0-1)은 all-or-nothing 이므로 (NPU 트랙 확정지식)
 //   한 컨테이너가 PE 2개를 동시 요청하면 fusion 노드를 부여한다.
 //   (파드 annotation 힌트는 Allocate API 에 전달되지 않아 v1 은 수량 규약만 사용
-//    — 편차 기록: 내부 시험 report §Phase1)
+//    — 편차 기록: 시험)
 
 import (
 	"context"
@@ -73,7 +73,7 @@ func DiscoverNPUPEs(devRoot string) ([]NPUDevice, error) {
 }
 
 // npuCompanions returns the mgmt/ch device paths that must accompany any PE
-// grant (furiosa 공식 세트 실측 대응 — 내부 시험 §2). mgmt 는 필수, ch 는 존재하는
+// grant (furiosa 공식 세트 실측 대응). mgmt 는 필수, ch 는 존재하는
 // 것만 포함.
 func npuCompanions(devRoot string, npuIdx int) ([]string, error) {
 	mgmt := filepath.Join(devRoot, fmt.Sprintf("npu%d_mgmt", npuIdx))
@@ -103,14 +103,14 @@ type NPUPlugin struct {
 	wg     sync.WaitGroup
 }
 
-// ErrNoDirectPEs signals that every PE is proxy-owned (내부 시험 다중 모델) —
+// ErrNoDirectPEs signals that every PE is proxy-owned (다중 모델) —
 // 구성 오류가 아니라 직접 경로(keti.io/npu) 없음 상태.
 var ErrNoDirectPEs = errors.New("직접 할당 풀이 비었음 (전 PE 가 프록시 전용)")
 
 // NewNPUPlugin discovers PEs under devRoot and prepares the plugin.
-// excludePE (예: "npu0pe0")는 직접 할당 풀에서 제외한다 — 내부 시험 게이트 1(B):
+// excludePE (예: "npu0pe0")는 직접 할당 풀에서 제외한다 — 시험 게이트 1(B):
 // 프록시 전용 PE 는 모델별 리소스(npu_model.go)로만 광고해 이중계상을 원천
-// 차단한다 (같은 PE 가 두 리소스 이름으로 계상되면 물리 초과 배치 — 내부 시험 재발 금지).
+// 차단한다 (같은 PE 가 두 리소스 이름으로 계상되면 물리 초과 배치 — 재발 금지).
 func NewNPUPlugin(devRoot string, excludePEs ...string) (*NPUPlugin, error) {
 	excluded := make(map[string]bool, len(excludePEs))
 	for _, pe := range excludePEs {
@@ -138,7 +138,7 @@ func NewNPUPlugin(devRoot string, excludePEs ...string) (*NPUPlugin, error) {
 		log.Printf("[npu] 발견: %s (%s)", npuDeviceID(d.NpuIdx, d.PEIdx), d.DevPath)
 	}
 	if len(p.devices) == 0 {
-		// 내부 시험: 다중 모델 구성에서는 전 PE 가 프록시 소유일 수 있다 —
+		// 시험: 다중 모델 구성에서는 전 PE 가 프록시 소유일 수 있다 —
 		// 오류가 아니라 "직접 경로 없음" 상태이므로 센티넬로 구분한다
 		// (호출측이 keti.io/npu 광고를 생략).
 		return nil, ErrNoDirectPEs

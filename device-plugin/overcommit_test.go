@@ -1,6 +1,6 @@
 package main
 
-// overcommit_test.go — 이중제수(내부 시험 Part A) 단위 시험.
+// overcommit_test.go — 이중제수(Part A) 단위 시험.
 // 컴퓨트 pct·SM 은 물리 LSU 제수, 메모리 quota 는 광고 LSU(=물리×factor) 제수.
 
 import "testing"
@@ -31,7 +31,7 @@ func TestAdvertisedUnits(t *testing.T) {
 }
 
 func TestDualDivisor(t *testing.T) {
-	// factor=1.0 회귀: 내부 시험 와 동일해야 한다.
+	// factor=1.0 회귀: 시험와 동일해야 한다.
 	p, gpu := mkPlugin(1.0)
 	sm, mem, pct := p.sliceSpec(gpu, 89)
 	if pct != 50 || mem != 48943 || sm != 94 {

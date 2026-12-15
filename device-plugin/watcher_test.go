@@ -1,6 +1,6 @@
 package main
 
-// 내부 시험 — watcher 선별 deregister 결정성 테스트 (O-2/watcher 위생).
+// 시험 — watcher 선별 deregister 결정성 테스트 (O-2/watcher 위생).
 // LSU 모드: 파드당 N개 device ID 중 canonical 1개만 등록됨.
 //   ① 조회 배선 시: canonical ID 1건만 POST (N-1건 노이즈 원천 제거)
 //   ② 조회 0건(플러그인 재시작 등): 전체 폴백하되 404 는 조용히 처리

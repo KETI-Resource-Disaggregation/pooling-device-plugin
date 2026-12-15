@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// [내부 시험 4부] smi ps 파싱 — 실제 출력 형태로 검증.
+// smi ps 파싱 — 실제 출력 형태로 검증.
 func TestScanSMIPSParse(t *testing.T) {
 	sample := `+---------+-------------+------+
 | PID     | NPU core    | CMD  |
@@ -55,7 +55,7 @@ func TestReservationsTTL(t *testing.T) {
 	}
 }
 
-// ★관측 실패 시 전량 Unhealthy 로 만들지 않는다(노드 NPU 통째 소실 방지).
+// 관측 실패 시 전량 Unhealthy 로 만들지 않는다(노드 NPU 통째 소실 방지).
 func TestHealthOfSMIFailureKeepsHealthy(t *testing.T) {
 	p := &RNGDPlugin{devices: map[string]RNGDDevice{
 		"keti-rngd1-pe0": {NpuIdx: 1, PEIdx: 0},
@@ -69,7 +69,7 @@ func TestHealthOfSMIFailureKeepsHealthy(t *testing.T) {
 			t.Fatalf("smi 실패 시 %s 를 점유로 보면 안 된다: %q", id, why)
 		}
 	}
-	// [내부 시험] 구판 단언 「smi 실패해도 우리 예약은 Unhealthy」를 뒤집었다 — 우리 예약 PE 는
+	// 구판 단언 「smi 실패해도 우리 예약은 Unhealthy」를 뒤집었다 — 우리 예약 PE 는
 	//   kubelet 이 할당 장치로 따로 기록해 다시 내주지 않는다. Unhealthy 로도 보내면 중복 차감이다.
 	h2, mine := p.healthOf(occ, peOwnership{pending: map[string]bool{"keti-rngd1-pe1": true}})
 	if h2["keti-rngd1-pe1"] != "" || mine["keti-rngd1-pe1"] == "" {
@@ -88,7 +88,7 @@ func TestHealthOfBusyAndReserved(t *testing.T) {
 	if h["keti-rngd1-pe0"] == "" {
 		t.Fatal("외부 점유 PE 는 Unhealthy 여야 한다")
 	}
-	// [내부 시험] 구판 단언 「우리 예약 PE 는 Unhealthy」를 뒤집었다(중복 차감의 원인).
+	// 구판 단언 「우리 예약 PE 는 Unhealthy」를 뒤집었다(중복 차감의 원인).
 	if h["keti-rngd1-pe4"] != "" {
 		t.Fatal("우리 예약 PE 는 Healthy 여야 한다(kubelet 이 할당 장치로 따로 뺀다)")
 	}

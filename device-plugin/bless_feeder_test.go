@@ -1,6 +1,6 @@
 package main
 
-// bless_feeder_test.go — 자동 배선 stale 배제·reconcile (내부 시험 Part B).
+// bless_feeder_test.go — 자동 배선 stale 배제·reconcile (Part B).
 
 import (
 	"net"
@@ -66,7 +66,7 @@ func TestRelaxedDecision(t *testing.T) {
 		{"동종 compute→전원 arm(strict)",
 			map[string]string{"c1": "compute", "c2": "compute"},
 			map[string]bool{"c1": true, "c2": true}},
-		{"★동종 memory→전원 arm(A-0: 양쪽 해제 금지=몫 소멸)",
+		{"동종 memory→전원 arm(A-0: 양쪽 해제 금지=몫 소멸)",
 			map[string]string{"m1": "memory", "m2": "memory"},
 			map[string]bool{"m1": true, "m2": true}},
 		{"미선언 혼재→전원 arm(안전 기본값)",

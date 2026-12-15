@@ -1,7 +1,7 @@
 package main
 
-// rngd_test.go — RNGD PE 플러그인 단위 테스트 (내부 시험).
-// 실기기 /dev/rngd 레이아웃(내부 시험 실측)을 임시 디렉토리로 재현한다.
+// rngd_test.go — RNGD PE 플러그인 단위 테스트.
+// 실기기 /dev/rngd 레이아웃을 임시 디렉토리로 재현한다.
 
 import (
 	"fmt"
@@ -20,7 +20,7 @@ func fakeRNGDRoot(t *testing.T) string {
 	for pe := 0; pe < 8; pe++ {
 		names = append(names, fmt.Sprintf("npu1pe%d", pe))
 	}
-	// fusion 노드: 정렬 페어 4 + 쿼드 2 (pe0-7 은 실기기에 없음 — 내부 시험)
+	// fusion 노드: 정렬 페어 4 + 쿼드 2 (pe0-7 은 실기기에 없음)
 	names = append(names, "npu1pe0-1", "npu1pe2-3", "npu1pe4-5", "npu1pe6-7",
 		"npu1pe0-3", "npu1pe4-7")
 	for ch := 0; ch < 8; ch++ {

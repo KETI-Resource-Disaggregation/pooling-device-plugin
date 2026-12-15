@@ -1,6 +1,6 @@
 package main
 
-// [내부 시험] NPU 할당 PE 중복 카운팅 수정 — 단위 시험 U1~U7.
+// NPU 할당 PE 중복 카운팅 수정 — 단위 시험 U1~U7.
 //   가짜 `furiosa-smi ps` 출력(parseSMIPS) + 가짜 kubelet 체크포인트(임시 파일) + 가짜 pid → 파드 UID.
 //   allocatable = Healthy 수(kubelet 이 Unhealthy 를 뺀다), 스케줄러 가용 = allocatable − 우리 파드 요청 합.
 
@@ -120,7 +120,7 @@ func TestU2ExternalOnePE(t *testing.T) {
 	}
 }
 
-// U3 — 외부 0~3 점유 + 우리 4PE 파드(4~7) (내부 시험 상황) → Unhealthy 4 → 4, 가용 0 유지
+// U3 — 외부 0~3 점유 + 우리 4PE 파드(4~7) (상황) → Unhealthy 4 → 4, 가용 0 유지
 func TestU3ExternalPlusOurs(t *testing.T) {
 	ck := filepath.Join(t.TempDir(), "ckpt")
 	writeCkpt(t, ck, map[string][]string{uidA: pes(4, 7)})
@@ -194,7 +194,7 @@ func TestU5OurPodEndsThenExternal(t *testing.T) {
 	}
 }
 
-// U6 — 조회 표기 단일 PE(npu0:0) · 범위(npu0:[0, 3]) 둘 다 해석(내부 시험 회귀)
+// U6 — 조회 표기 단일 PE(npu0:0) · 범위(npu0:[0, 3]) 둘 다 해석(회귀)
 func TestU6SMIFormats(t *testing.T) {
 	b := parseSMIPS(smiTable("| 900 | npu0:0 | a |", "| 901 | npu0:[4, 7] | b |", "| 902 | npu0:[2, 2] | c |"))
 	want := map[string]string{

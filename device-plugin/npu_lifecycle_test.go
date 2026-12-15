@@ -1,6 +1,6 @@
 package main
 
-// npu_lifecycle_test.go — 내부 시험: 자동 등록/해제/복원/watcher canonical.
+// npu_lifecycle_test.go — 시험: 자동 등록/해제/복원/watcher canonical.
 
 import (
 	"encoding/json"
@@ -178,7 +178,7 @@ func TestRestoreSkipsStaleEntries(t *testing.T) {
 	os.WriteFile(f, []byte(cp), 0o644)
 	p.RestoreFromCheckpoint(f, map[string]bool{"live-other": true})
 	if p.IsSlotRegistered("keti-npu0pe0-resnet50-s01") {
-		t.Fatal("★stale 엔트리(삭제된 파드)가 재등록됨 — 고아 생성")
+		t.Fatal("stale 엔트리(삭제된 파드)가 재등록됨 — 고아 생성")
 	}
 	if len(fm.paths()) != 0 {
 		t.Fatalf("stale 엔트리에 feeder 호출 발생: %v", fm.paths())
