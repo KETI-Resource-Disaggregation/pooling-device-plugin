@@ -91,8 +91,9 @@ type DevicePlugin struct {
 	//   기본 빈 값 = 꺼짐(마운트도 env 도 없다 — tracer 와 같은 규약).
 	fastTeardownDir string
 
-	// 유휴 편승 주입(KRAKEN_TIME_WC=1)
-	timeWC bool
+	// 유휴 편승 주입(KRAKEN_TIME_WC=1) · 게이트 계측 주입(KRAKEN_GATE_METRICS=1)
+	timeWC      bool
+	gateMetrics bool
 	// boosterRegister — Allocate 시 Booster 자동 등록 (KRAKEN_BOOSTER=1).
 	boosterRegister bool
 
@@ -668,6 +669,10 @@ func (p *DevicePlugin) Allocate(
 			//   파드 단위로 끄려면 해당 파드 spec 에 BLESS_TIME_WC=0 을 지정함(파드 spec 의 env 가 우선함).
 			if p.timeWC {
 				car.Envs["BLESS_TIME_WC"] = "1"
+			}
+			// 게이트 전환 횟수 · 대기 시간 계측 — /feeder/occupancy 가 읽음.
+			if p.gateMetrics {
+				car.Envs["BLESS_GATE_METRICS"] = "1"
 			}
 		}
 

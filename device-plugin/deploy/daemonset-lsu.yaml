@@ -100,6 +100,9 @@ spec:
             #   해당 파드 spec 에 env BLESS_TIME_WC=0. 노드 단위로 끄려면 두 곳 모두 "0".
             - name: KRAKEN_TIME_WC
               value: "1"
+            # 게이트 전환 횟수 · 대기 시간 계측 — /feeder/occupancy 의 gate_wait(_us)
+            - name: KRAKEN_GATE_METRICS
+              value: "1"
             # Deep Scanner 관측 연결 — 기본 꺼짐(opt-in).
             #   꺼지면 obs_class 를 읽지 않아 기존 동작과 한 비트도 다르지 않다.
             - name: KRAKEN_SCANNER_LINK

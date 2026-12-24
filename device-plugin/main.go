@@ -240,7 +240,9 @@ func main() {
 	}
 	plugin.boosterRegister = boosterOn
 	plugin.timeWC = os.Getenv("KRAKEN_TIME_WC") == "1"
-	log.Printf("[main] 유휴 편승 주입=%v (KRAKEN_TIME_WC)", plugin.timeWC)
+	plugin.gateMetrics = os.Getenv("KRAKEN_GATE_METRICS") == "1"
+	log.Printf("[main] 유휴 편승 주입=%v (KRAKEN_TIME_WC) · 게이트 계측 주입=%v (KRAKEN_GATE_METRICS)",
+		plugin.timeWC, plugin.gateMetrics)
 
 	// 빠른 종료 주입 — 기본 꺼짐. T-7: libbless/tracer 경로와 같은
 	//   기동 시 존재 검증을 붙인다. 여기서 거부하지 않으면 PYTHONPATH 만 걸리고
