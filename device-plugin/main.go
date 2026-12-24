@@ -239,6 +239,8 @@ func main() {
 			"Allocate 가 Booster 에 등록하고 파드 종료 시 해제한다")
 	}
 	plugin.boosterRegister = boosterOn
+	plugin.timeWC = os.Getenv("KRAKEN_TIME_WC") == "1"
+	log.Printf("[main] 유휴 편승 주입=%v (KRAKEN_TIME_WC)", plugin.timeWC)
 
 	// 빠른 종료 주입 — 기본 꺼짐. T-7: libbless/tracer 경로와 같은
 	//   기동 시 존재 검증을 붙인다. 여기서 거부하지 않으면 PYTHONPATH 만 걸리고

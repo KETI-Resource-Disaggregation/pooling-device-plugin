@@ -91,6 +91,8 @@ type DevicePlugin struct {
 	//   기본 빈 값 = 꺼짐(마운트도 env 도 없다 — tracer 와 같은 규약).
 	fastTeardownDir string
 
+	// 유휴 편승 주입(KRAKEN_TIME_WC=1)
+	timeWC bool
 	// boosterRegister — Allocate 시 Booster 자동 등록 (KRAKEN_BOOSTER=1).
 	boosterRegister bool
 
@@ -660,6 +662,12 @@ func (p *DevicePlugin) Allocate(
 				// 워크로드 클래스 선언(파드 env KRAKEN_WORKLOAD_CLASS) →
 				// /tmp/class = 호스트 <blessSockDir>/<devID>/class. wirer 쌍 판정용.
 				car.Envs["BLESS_CLASS_LOG"] = "/tmp/class"
+			}
+			// 유휴 편승 — 크레딧이 소진되어도 다른 작업이 GPU 를 사용하지 않는 동안에는
+			//   실행을 막지 않음. 신호(peer_idle)는 feeder 가 보냄(controller env KRAKEN_TIME_WC — 같은 값 사용).
+			//   파드 단위로 끄려면 해당 파드 spec 에 BLESS_TIME_WC=0 을 지정함(파드 spec 의 env 가 우선함).
+			if p.timeWC {
+				car.Envs["BLESS_TIME_WC"] = "1"
 			}
 		}
 
