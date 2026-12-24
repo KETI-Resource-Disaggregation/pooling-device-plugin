@@ -57,7 +57,7 @@ spec:
       containers:
         # ── ① device plugin (LSU + NPU + libbless 주입) ─────────────────────
         - name: plugin
-          image: kraken-device-plugin:exp177
+          image: kraken-device-plugin:exp197f
           imagePullPolicy: IfNotPresent
           args:
             - --lsu
@@ -139,7 +139,7 @@ spec:
 
         # ── ② controller (SHM v2, 사이드카) ─────────────────────────────────
         - name: controller
-          image: kraken-device-plugin:exp177
+          image: kraken-device-plugin:exp197f
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-controller.sh"]
           env:
@@ -153,8 +153,12 @@ spec:
             #   지금까지 라이브에 kubectl patch 로만 얹혀 있었다. apply 가 지우지는
             #   않지만(strategic merge), **클러스터를 재구축하면 사라진다** — 재현
             #   가능한 원본이 실제 상태와 달랐다.
+            # 유휴 몫 재분배 — 기본 켜짐.
+            #   어느 테넌트에도 계약되지 않은 몫(1 − Σ계약)만 추가 사용 의사가 있는 작업에 더함.
+            #   오버커밋(Σ>1)에서는 동작하지 않고, 게이트를 해제한 작업의 계약 몫은
+            #   사용하지 않음(feeder.py budgets). 끄려면 "0".
             - name: KRAKEN_REDIST
-              value: "0"          # 유휴 몫 재분배 — 기본 꺼짐
+              value: "1"
             # 시간축 WC 시제 — 기본 꺼짐(코드 기본과 일치). 켜면 feeder 가
             #   armed 테넌트에 peer_idle 신호를 push 하고, BLESS_TIME_WC=1 파드가
             #   편승 통과(분리 회계). 시제 단계 — 라이브 상시 아님.
@@ -193,7 +197,7 @@ spec:
         #   죽거나 재기동해도 안전: 몫 적용은 임대라 3초 내 계약 복귀,
         #   재기동은 기준선을 새로 잡는다(G4 실측 2.57s·BASE_LOCK 신규).
         - name: feedback
-          image: kraken-device-plugin:exp177
+          image: kraken-device-plugin:exp197f
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-feedback.sh"]
           env:
@@ -211,7 +215,7 @@ spec:
         #   "CR 만 올리면 붙는다" — 수동 기동 제거.
         #   KRAKEN_ADVERTISER=0 이면 대기만 하고 아무 것도 안 한다(스위치).
         - name: advertiser
-          image: kraken-device-plugin:exp177
+          image: kraken-device-plugin:exp197f
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-advertiser.sh"]
           env:
