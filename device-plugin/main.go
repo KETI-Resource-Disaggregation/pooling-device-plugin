@@ -67,6 +67,13 @@ func main() {
 		"libcupti.so.12 가 있는 호스트 디렉토리 — --tracer-so 와 짝")
 	tracerFlushMS := flag.Int("tracer-flush-ms", 100,
 		"KTRACE_FLUSH_MS — 커널 레코드 플러시 주기 (검증 구성)")
+	// NPU 요청 게이트(상주) 슬롯 리소스. 모델 이름이 비면 광고하지 않음(기능 꺼짐).
+	npuGateModel := flag.String("npu-gate-model", "",
+		"NPU 요청 게이트의 모델 이름 — keti.re.kr/npu-<이름> 슬롯 10개를 광고한다(빈 값 = 꺼짐)")
+	npuGateDir := flag.String("npu-gate-dir", "",
+		"게이트 디렉터리(관리 소켓 · 테넌트 제어 소켓 · 로그). 기본 /var/lib/kraken/npu-gate/<이름>")
+	npuGateURL := flag.String("npu-gate-url", "http://127.0.0.1:18200",
+		"파드에 알려 줄 게이트 주소(KETI_NPU_GATE_URL)")
 	tracerBufKB := flag.Int("tracer-buf-kb", 64,
 		"KTRACE_BUF_KB — CUPTI 활동 버퍼 크기 (검증 구성)")
 	// 기본 켜짐으로 전환. 경로 기본값 = entrypoint 가 place() 로
@@ -314,6 +321,22 @@ func main() {
 			}
 			npuModels = append(npuModels, m)
 		}
+	}
+
+	// ── NPU 요청 게이트 슬롯 — keti.re.kr/npu-<모델> ────────────
+	//   게이트 본체(npu_gate.py)는 같은 DaemonSet 파드의 사이드카임. 여기서는 슬롯을 광고하고,
+	//   Allocate 때 테넌트 · 토큰을 게이트에 등록하고 feeder 에 몫(슬롯/10)을 등록함.
+	if *npuGateModel != "" {
+		dir := *npuGateDir
+		if dir == "" {
+			dir = "/var/lib/kraken/npu-gate/" + *npuGateModel
+		}
+		m := NewNPUGatePlugin(*npuGateModel, dir, *npuGateURL)
+		m.controller = ctrl
+		if err := m.Start(); err != nil {
+			log.Fatalf("[main] NPU 게이트 슬롯 리소스 시작 실패 (%s): %v", *npuGateModel, err)
+		}
+		npuModels = append(npuModels, m)
 	}
 
 	// ── RNGD 모듈 (keti.re.kr/npu-pe PE 단위, 정렬 블록 강제) ────────

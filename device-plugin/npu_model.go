@@ -19,6 +19,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -59,6 +61,15 @@ type NPUModelPlugin struct {
 	allocs       map[string]int    // canonical 슬롯 ID → 슬롯 수 (해제·복원용)
 	allocsMu     sync.Mutex
 
+	// ── 게이트 모드 — NPU 요청 게이트(runtime/npu_proxy/npu_gate.py) 슬롯 ──
+	//   gateURL 이 있으면 게이트 모드임. 프록시 방식과 다른 점:
+	//     · 파드는 데이터 소켓 마운트 대신 HTTP 주소와 토큰을 받음
+	//     · 테넌트는 Allocate 때 발급한 토큰으로 식별됨
+	//     · feeder 에는 resource "npu:<모델>" 로 등록함 — GPU 와 다른 봉투(feeder.py budgets)
+	gateURL   string
+	feederRes string            // feeder resource 태그 (기본 "npu")
+	tokens    map[string]string // canonical 슬롯 ID → 토큰
+
 	server *grpc.Server
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -89,6 +100,8 @@ func newNPUModelPluginSock(model, pe, proxyDir, sockName string) *NPUModelPlugin
 		socketPath:   filepath.Join(pluginSocketDir, sockName),
 		sockName:     sockName,
 		allocs:       make(map[string]int),
+		feederRes:    "npu",
+		tokens:       make(map[string]string),
 		stopCh:       make(chan struct{}),
 	}
 	for i := 0; i < npuModelSlots; i++ {
@@ -96,6 +109,83 @@ func newNPUModelPluginSock(model, pe, proxyDir, sockName string) *NPUModelPlugin
 			fmt.Sprintf("keti-%s-%s-s%02d", pe, model, i))
 	}
 	return p
+}
+
+// NewNPUGatePlugin prepares the slot resource of the resident NPU request gate.
+// resource = keti.re.kr/npu-<model>, 슬롯 10개(슬롯 수 ÷ 10 = 시간 몫).
+func NewNPUGatePlugin(model, gateDir, gateURL string) *NPUModelPlugin {
+	p := newNPUModelPluginSock(model, "gate", gateDir, "kraken-npu-gate-"+model+".sock")
+	p.resourceName = "keti.re.kr/npu-" + model
+	p.gateURL = gateURL
+	p.feederRes = "npu:" + model
+	p.loadTokens()
+	return p
+}
+
+func (p *NPUModelPlugin) tokenFile() string { return filepath.Join(p.proxyDir, "tokens.json") }
+
+// loadTokens reads persisted tokens (DaemonSet 재기동 뒤에도 실행 중인 파드의 토큰이 유효해야 함 —
+// 토큰은 Allocate 때 파드 env 로 전달되어 바뀌지 않음).
+func (p *NPUModelPlugin) loadTokens() {
+	raw, err := os.ReadFile(p.tokenFile())
+	if err != nil {
+		return
+	}
+	m := map[string]string{}
+	if json.Unmarshal(raw, &m) == nil {
+		p.allocsMu.Lock()
+		p.tokens = m
+		p.allocsMu.Unlock()
+	}
+}
+
+// saveTokensLocked writes tokens atomically (0600). 호출자가 allocsMu 를 잡고 있어야 함.
+func (p *NPUModelPlugin) saveTokensLocked() {
+	raw, err := json.Marshal(p.tokens)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(p.proxyDir, 0o755); err != nil {
+		log.Printf("[npu-model] 경고: 게이트 디렉터리 생성 실패 (%s): %v", p.proxyDir, err)
+		return
+	}
+	tmp := p.tokenFile() + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		log.Printf("[npu-model] 경고: 토큰 저장 실패: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, p.tokenFile()); err != nil {
+		log.Printf("[npu-model] 경고: 토큰 저장 실패: %v", err)
+	}
+}
+
+// issueToken makes a fresh random token for the tenant (같은 슬롯이 새 파드에 할당되면 이전 토큰은 무효가 됨).
+func (p *NPUModelPlugin) issueToken(tenant string) (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(b)
+	p.allocsMu.Lock()
+	p.tokens[tenant] = tok
+	p.saveTokensLocked()
+	p.allocsMu.Unlock()
+	return tok, nil
+}
+
+// feederRegisterArm registers+arms one tenant on the feeder. 반환: 성공 여부.
+func (p *NPUModelPlugin) feederRegisterArm(tenant string, slots int) bool {
+	ratio := float64(slots) / float64(npuModelSlots)
+	sock, logPath := p.tenantPaths(tenant)
+	if err := p.controller.FeederRegister(tenant, sock, logPath, ratio, p.feederRes); err != nil {
+		log.Printf("[npu-model] 경고: feeder register 실패 (%s): %v — 파드 기동은 계속", tenant, err)
+		return false
+	}
+	if err := p.controller.FeederArm(tenant); err != nil {
+		log.Printf("[npu-model] 경고: feeder arm 실패 (%s): %v", tenant, err)
+		return false
+	}
+	return true
 }
 
 // Start serves gRPC and registers the model resource with kubelet.
@@ -147,6 +237,11 @@ func (p *NPUModelPlugin) Start() error {
 		return fmt.Errorf("kubelet 등록 실패 (%s): %w", p.resourceName, err)
 	}
 
+	if p.gateURL != "" {
+		log.Printf("[npu-model] 준비 완료: resource=%s 슬롯=%d개 (요청 게이트 %s, dir=%s)",
+			p.resourceName, npuModelSlots, p.gateURL, p.proxyDir)
+		return nil
+	}
 	log.Printf("[npu-model] 준비 완료: resource=%s pe=%s 슬롯=%d개 (프록시 경유)",
 		p.resourceName, p.pe, npuModelSlots)
 	return nil
@@ -210,26 +305,43 @@ func (p *NPUModelPlugin) tenantPaths(tenant string) (string, string) {
 // autoRegister wires a tenant into proxy+feeder: admin register(소켓 선생성)
 // → feeder register(ratio=slots/10, resource=npu) → arm. 오류는 경고 반환만.
 func (p *NPUModelPlugin) autoRegister(tenant string, slots int) {
-	if err := p.adminSend("register " + tenant); err != nil {
+	reg := "register " + tenant
+	if p.gateURL != "" {
+		p.allocsMu.Lock()
+		tok, ok := p.tokens[tenant]
+		p.allocsMu.Unlock()
+		if !ok {
+			// 토큰 파일이 유실됨 — 실행 중인 파드의 env 토큰을 확인할 수 없으므로 경고를 남김.
+			log.Printf("[npu-model][경고] %s 의 토큰이 없다 — 그 파드의 요청은 게이트가 거절한다(파드 재생성 필요)", tenant)
+		} else {
+			reg += " " + tok
+		}
+	}
+	if err := p.adminSend(reg); err != nil {
 		log.Printf("[npu-model] 경고: 프록시 admin register 실패 (%s): %v", tenant, err)
 	}
 	if p.controller == nil {
 		return
 	}
-	ratio := float64(slots) / float64(npuModelSlots)
-	sock, logPath := p.tenantPaths(tenant)
-	if err := p.controller.FeederRegister(tenant, sock, logPath, ratio, "npu"); err != nil {
-		log.Printf("[npu-model] 경고: feeder register 실패 (%s): %v — 파드 기동은 계속", tenant, err)
-		return
+	// 게이트가 제어 소켓을 생성할 시간을 둠(관리 소켓은 단방향이라 응답이 없음) — 소켓이 생기기 전에
+	//   보낸 feeder 의 arm 명령은 전달되지 않음.
+	if p.gateURL != "" {
+		sock, _ := p.tenantPaths(tenant)
+		for i := 0; i < 50; i++ {
+			if _, err := os.Stat(sock); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
-	if err := p.controller.FeederArm(tenant); err != nil {
-		log.Printf("[npu-model] 경고: feeder arm 실패 (%s): %v", tenant, err)
+	if !p.feederRegisterArm(tenant, slots) {
 		return
 	}
 	p.allocsMu.Lock()
 	p.allocs[tenant] = slots
 	p.allocsMu.Unlock()
-	log.Printf("[npu-model] 자동 등록: tenant=%s ratio=%.1f (slots=%d)", tenant, ratio, slots)
+	log.Printf("[npu-model] 자동 등록: tenant=%s ratio=%.1f (slots=%d, resource=%s)", tenant,
+		float64(slots)/float64(npuModelSlots), slots, p.feederRes)
 }
 
 // CleanupTenant tears a tenant down: feeder release+deregister + 프록시
@@ -249,6 +361,10 @@ func (p *NPUModelPlugin) CleanupTenant(tenant string) {
 	}
 	p.allocsMu.Lock()
 	delete(p.allocs, tenant)
+	if _, ok := p.tokens[tenant]; ok {
+		delete(p.tokens, tenant) // 해제된 파드의 토큰은 즉시 무효화함
+		p.saveTokensLocked()
+	}
 	remaining := make(map[string]int, len(p.allocs))
 	for t, n := range p.allocs {
 		remaining[t] = n
@@ -328,6 +444,21 @@ func (p *NPUModelPlugin) modelAllocateOne(ids []string) (map[string]string, []*p
 	sorted := append([]string(nil), ids...)
 	sort.Strings(sorted)
 	canonical := sorted[0] // 테넌트 ID = canonical 슬롯 (GPU LSU 경로와 동형, 위생)
+	if p.gateURL != "" {
+		// 게이트 모드 — 장치 노드와 마운트 없이 주소와 토큰만 전달함.
+		tok, err := p.issueToken(canonical)
+		if err != nil {
+			return nil, nil, fmt.Errorf("토큰 발급 실패: %w", err)
+		}
+		return map[string]string{
+			"KETI_NPU_GATE_URL":    p.gateURL,
+			"KETI_NPU_GATE_MODEL":  p.model,
+			"KETI_NPU_GATE_TENANT": canonical,
+			"KETI_NPU_GATE_TOKEN":  tok,
+			"KETI_NPU_GATE_SLOTS":  fmt.Sprintf("%d", len(ids)),
+			"KETI_NPU_GATE_SHARE":  fmt.Sprintf("%.1f", float64(len(ids))/float64(npuModelSlots)),
+		}, nil, nil
+	}
 	envs := map[string]string{
 		"KETI_NPU_PROXY_MODEL":     p.model,
 		"KETI_NPU_PROXY_PE":        p.pe,
@@ -359,11 +490,14 @@ func (p *NPUModelPlugin) Allocate(
 		}
 		resp.ContainerResponses = append(resp.ContainerResponses,
 			&pluginapi.ContainerAllocateResponse{Envs: envs, Mounts: mounts})
-		log.Printf("[npu-model] Allocate: slots=%d tenant=%s share=%s (proxy=%s)",
-			len(creq.DevicesIds), envs["KETI_NPU_PROXY_TENANT"],
-			envs["KETI_NPU_PROXY_SHARE"], p.pe)
+		tenant, share := envs["KETI_NPU_PROXY_TENANT"], envs["KETI_NPU_PROXY_SHARE"]
+		if p.gateURL != "" {
+			tenant, share = envs["KETI_NPU_GATE_TENANT"], envs["KETI_NPU_GATE_SHARE"]
+		}
+		log.Printf("[npu-model] Allocate: slots=%d tenant=%s share=%s (%s)",
+			len(creq.DevicesIds), tenant, share, p.resourceName)
 		// 시험: 슬롯 → feeder 자동 등록 (실패해도 Allocate 는 성공)
-		p.autoRegister(envs["KETI_NPU_PROXY_TENANT"], len(creq.DevicesIds))
+		p.autoRegister(tenant, len(creq.DevicesIds))
 	}
 	return resp, nil
 }
