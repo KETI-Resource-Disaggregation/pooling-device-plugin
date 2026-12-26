@@ -197,6 +197,30 @@ func (c *ControllerClient) FeederRegister(tenant, sock, logPath string,
 		"time_ratio": ratio, "resource": resource})
 }
 
+// FeederTenants returns the set of tenants currently registered on the feeder
+// (NPU 게이트 슬롯의 주기 동기화용 — controller 만 재시작되면 등록이 사라지므로 다시 맞춤).
+func (c *ControllerClient) FeederTenants() (map[string]bool, error) {
+	resp, err := c.client.Get(c.baseURL + "/feeder/status")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("/feeder/status → HTTP %d", resp.StatusCode)
+	}
+	var st struct {
+		Tenants map[string]json.RawMessage `json:"tenants"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(st.Tenants))
+	for t := range st.Tenants {
+		out[t] = true
+	}
+	return out, nil
+}
+
 // FeederArm arms the gate for a tenant.
 func (c *ControllerClient) FeederArm(tenant string) error {
 	return c.feederPost("/feeder/arm", map[string]interface{}{"tenant": tenant})

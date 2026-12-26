@@ -367,6 +367,7 @@ func main() {
 		for _, m := range npuModels {
 			watcher.SetNPUWatch(m.resourceName, m.CleanupTenant)
 			m.RestoreFromCheckpoint(kubeletCheckpointPath, watcher.LivePodUIDs())
+			m.livePods = watcher.LivePodUIDs
 		}
 		watcher.Start()
 		log.Printf("[main] Pod Watcher 시작: checkpoint=%s", kubeletCheckpointPath)

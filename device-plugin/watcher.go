@@ -270,6 +270,11 @@ func (w *PodWatcher) watchOnce() error {
 			}
 			if isPodTerminated(pod) {
 				w.deregisterForPod(pod)
+			} else if event.Type == watch.Deleted {
+				// 실행 중에 강제 삭제된 파드(--force --grace-period=0)는 종료 단계를 거치지 않고 사라짐.
+				//   GPU 슬롯은 재조정 루프가 회수하지만 NPU 슬롯에는 해당 루프가 없으므로 여기서 정리함.
+				//   NPU 테넌트는 요청 단위로 처리되므로 바로 정리해도 안전함.
+				w.cleanupNPUForPod(pod)
 			}
 		}
 	}
@@ -583,8 +588,8 @@ func (w *PodWatcher) podWantsOurResource(pod *corev1.Pod) bool {
 	return false
 }
 
-func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
-	// NPU 모델 슬롯 정리 — canonical(정렬 최솟값) 1건만.
+// cleanupNPUForPod releases the NPU model slots of the pod (canonical(정렬 최솟값) 1건만).
+func (w *PodWatcher) cleanupNPUForPod(pod *corev1.Pod) {
 	w.podToDevicesMu.Lock()
 	slots, hasNpu := w.podToNpuSlots[string(pod.UID)]
 	npuRes := w.podToNpuRes[string(pod.UID)]
@@ -606,6 +611,10 @@ func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
 			cleanup(slots[0])
 		}
 	}
+}
+
+func (w *PodWatcher) deregisterForPod(pod *corev1.Pod) {
+	w.cleanupNPUForPod(pod)
 
 	w.podToDevicesMu.Lock()
 	devices, ok := w.podToDevices[string(pod.UID)]
