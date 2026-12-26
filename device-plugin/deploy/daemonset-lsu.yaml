@@ -78,6 +78,10 @@ spec:
             # 빠른 해지 — **기본 켜짐**. 경로는 entrypoint place()
             #   가 반드시 놓는 자리. 끄기는 아래 KRAKEN_FAST_TEARDOWN=0.
             - --fast-teardown-dir=/var/lib/kraken/py
+            # NPU 요청 게이트 슬롯 — keti.re.kr/npu-qwen25 10개(슬롯 수 ÷ 10 = 시간 몫).
+            #   이름은 npu-gate 사이드카의 NPU_GATE_MODEL 과 같아야 함. 줄을 삭제하면 슬롯을 광고하지 않음.
+            - --npu-gate-model=qwen25
+            - --npu-gate-url=http://$(HOST_IP):18200
           env:
             # 빠른 해지 스위치 — 코드 기본(켜짐)과 일치시킨 "1".
             #   해지 22.95% 단축(n=100·지터, 목표 10%)·파일 유실 해소(레지스트리
@@ -111,6 +115,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: HOST_IP            # 게이트 주소(--npu-gate-url)에 사용 — 파드가 노드 주소로 접속함
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
           securityContext:
             privileged: true
           volumeMounts:
@@ -230,6 +238,42 @@ spec:
               value: "1"
             - name: LOG
               value: /var/lib/kraken/lease.log
+          volumeMounts:
+            - name: kraken-state
+              mountPath: /var/lib/kraken
+
+        # ── ⑦ npu-gate (NPU 요청 게이트) ────────────────
+        #   keti.re.kr/npu-qwen25 슬롯을 할당받은 파드의 추론 요청을 몫에 따라 순서를 정해 처리함(HTTP :18200).
+        #   이 컨테이너는 NPU 를 직접 사용하지 않음. 테넌트가 생기면 처리기 파드(kraken-npu-runner-qwen25,
+        #     pooling-dev)를 기동해 keti.re.kr/npu-pe 를 정상 요청하고, 테넌트가 없어지면 30 s 뒤 삭제함.
+        #     PE 가 부족하면 처리기는 Pending 으로 대기하고 요청은 사유와 함께 503 을 받음.
+        #   KRAKEN_NPU_GATE=0 이면 대기만 함.
+        - name: npu-gate
+          image: kraken-device-plugin:exp197f
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/kraken/entrypoint-npu-gate.sh"]
+          env:
+            - name: KRAKEN_NPU_GATE
+              value: "1"
+            - name: NPU_GATE_MODEL
+              value: qwen25
+            - name: NPU_GATE_MODEL_ID
+              value: furiosa-ai/Qwen2.5-0.5B-Instruct
+            # 표준 조건: 처리기 8PE · 동시 요청 4 · 잔고 상한 1 s
+            - name: NPU_GATE_PE
+              value: "8"
+            - name: NPU_GATE_WORKERS
+              value: "4"
+            - name: GATE_CREDIT_CAP_US
+              value: "1000000"
+            - name: GATE_POLICY
+              value: wfq
+            - name: NPU_GATE_RUNNER_NS
+              value: pooling-dev
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           volumeMounts:
             - name: kraken-state
               mountPath: /var/lib/kraken
@@ -362,6 +406,34 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: kraken-device-plugin-lsu
+subjects:
+  - kind: ServiceAccount
+    name: kraken-device-plugin-lsu
+    namespace: kube-system
+
+---
+# NPU 요청 게이트가 처리기(runner) 파드를 생성하는 권한 — pooling-dev 네임스페이스로 한정함.
+#   조회 · 삭제 권한은 위 ClusterRole 에 있음(pods get/list/watch/delete).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kraken-npu-gate-runner
+  namespace: pooling-dev
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kraken-npu-gate-runner
+  namespace: pooling-dev
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kraken-npu-gate-runner
 subjects:
   - kind: ServiceAccount
     name: kraken-device-plugin-lsu
