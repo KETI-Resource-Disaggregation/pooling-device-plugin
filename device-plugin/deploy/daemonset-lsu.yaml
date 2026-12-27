@@ -244,6 +244,20 @@ spec:
             - name: kraken-state
               mountPath: /var/lib/kraken
 
+        # ── ⑤ scanner (워크로드 분석기) ──
+        #   tracer 가 남긴 1 s 요약을 읽어 작업마다 최근 10 s 의 성격을 판정하고 obs_class 로 기록함.
+        #   KRAKEN_SCANNER=0 이면 대기만 함(이때 와이어러는 선언만 사용함).
+        - name: scanner
+          image: kraken-device-plugin:exp197f
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/kraken/entrypoint-scanner.sh"]
+          env:
+            - name: KRAKEN_SCANNER
+              value: "1"
+          volumeMounts:
+            - name: kraken-state
+              mountPath: /var/lib/kraken
+
         # ── ⑦ npu-gate (NPU 요청 게이트) ────────────────
         #   keti.re.kr/npu-qwen25 슬롯을 할당받은 파드의 추론 요청을 몫에 따라 순서를 정해 처리함(HTTP :18200).
         #   이 컨테이너는 NPU 를 직접 사용하지 않음. 테넌트가 생기면 처리기 파드(kraken-npu-runner-qwen25,
