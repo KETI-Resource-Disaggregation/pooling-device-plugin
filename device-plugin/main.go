@@ -76,6 +76,14 @@ func main() {
 		"파드에 알려 줄 게이트 주소(KETI_NPU_GATE_URL)")
 	tracerBufKB := flag.Int("tracer-buf-kb", 64,
 		"KTRACE_BUF_KB — CUPTI 활동 버퍼 크기 (검증 구성)")
+	// 상주 분석용 tracer 설정. 집계 창 1000 ms = 분석기가 읽는 1 s 덩어리(scan_loop 가
+	//   10개를 모아 10 s 창을 구성함). 0 이면 커널마다 한 줄을 기록함.
+	tracerAggMS := flag.Int("tracer-agg-ms", 1000,
+		"KTRACE_AGG_MS — tracer 가 이 주기마다 커널 이름별 합계만 쓴다(0 = 커널마다 한 줄, 종전 형식)")
+	//   출력 상한 64 MB: 집계 형식은 초당 수~수십 KB 이므로 회전이 몇 시간에 한 번임. 커널별 형식을
+	//   사용할 때의 디스크 사용 상한이기도 함(프로세스당 최대 128 MB).
+	tracerMaxMB := flag.Int("tracer-max-mb", 64,
+		"KTRACE_MAX_MB — tracer 출력 파일 상한(넘으면 .1 로 넘기고 새로 쓴다). 0 = 무제한")
 	// 기본 켜짐으로 전환. 경로 기본값 = entrypoint 가 place() 로
 	//   반드시 놓는 자리(entrypoint-plugin.sh:28-29). 켜고 끄기는 아래
 	//   KRAKEN_FAST_TEARDOWN 스위치가 맡는다(코드 기본=DS env="1" 일치).
@@ -233,8 +241,11 @@ func main() {
 		plugin.cuptiDir = *cuptiDir
 		plugin.tracerFlushMS = *tracerFlushMS
 		plugin.tracerBufKB = *tracerBufKB
+		plugin.tracerAggMS = *tracerAggMS
+		plugin.tracerMaxMB = *tracerMaxMB
 		log.Printf("[main] CUPTI 커널 관측 주입 활성: tracer=%s cupti=%s "+
-			"flush=%dms buf=%dKB", *tracerSO, *cuptiDir, *tracerFlushMS, *tracerBufKB)
+			"flush=%dms buf=%dKB agg=%dms max=%dMB", *tracerSO, *cuptiDir, *tracerFlushMS, *tracerBufKB,
+			*tracerAggMS, *tracerMaxMB)
 	}
 
 	// 종료 감지 자동 등록 — controller 와 **같은 스위치**를 쓴다.

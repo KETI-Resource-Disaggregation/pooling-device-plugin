@@ -85,6 +85,9 @@ type DevicePlugin struct {
 	cuptiDir      string
 	tracerFlushMS int
 	tracerBufKB   int
+	// 상주 분석용: 집계 창(ms, 0 = 커널별 형식) · 출력 파일 상한(MB, 0 = 무제한)
+	tracerAggMS int
+	tracerMaxMB int
 
 	// fastTeardownDir = sitecustomize.py 가 든 호스트 디렉터리.
 	//   지정 시 GPU Allocate 가 PYTHONPATH + BLESS_FAST_TEARDOWN=1 을 주입한다.
@@ -708,6 +711,14 @@ func (p *DevicePlugin) Allocate(
 			car.Envs["KTRACE_OUT"] = "/tmp/trace.%p.txt"
 			car.Envs["KTRACE_FLUSH_MS"] = fmt.Sprintf("%d", p.tracerFlushMS)
 			car.Envs["KTRACE_BUF_KB"] = fmt.Sprintf("%d", p.tracerBufKB)
+			// 상주 분석: 이름별 합계만 기록하고(집계), 파일은 상한에서 넘김.
+			//   0 은 기능 없음이므로 env 를 넣지 않음.
+			if p.tracerAggMS > 0 {
+				car.Envs["KTRACE_AGG_MS"] = fmt.Sprintf("%d", p.tracerAggMS)
+			}
+			if p.tracerMaxMB > 0 {
+				car.Envs["KTRACE_MAX_MB"] = fmt.Sprintf("%d", p.tracerMaxMB)
+			}
 			car.Envs["KRAKEN_TRACE"] = "1"
 		}
 
