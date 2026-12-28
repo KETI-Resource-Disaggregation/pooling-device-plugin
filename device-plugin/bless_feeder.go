@@ -151,6 +151,17 @@ func readObsClass(dir string) string {
 //
 // 반환: (유효 class, 사유). 사유는 로그·이벤트에 실린다.
 func effectiveClass(decl, obs string) (string, string) {
+	return effectiveClassWC(decl, obs, timeWCOn)
+}
+
+// timeWCOn: 유휴 편승(KRAKEN_TIME_WC)이 켜져 있으면 선언이 없는 조합의 게이트는 해제하지 않음.
+//   편승이 켜지면 게이트가 걸린 상태에서도 두 작업이 함께 실행됨. 이때 메모리 집약 쪽만 해제하면 연산 쪽은
+//   편승 상대가 없어져 계약보다 적게 받게 됨(무장된 작업이 하나이면 편승 신호를 보내지 않음).
+//   memory 로 선언한 작업은 처리량보다 해당 작업의 속도를 우선한다는 뜻이므로 그대로 해제함.
+//   편승이 꺼져 있으면 관측만으로도 해제함.
+var timeWCOn = os.Getenv("KRAKEN_TIME_WC") == "1"
+
+func effectiveClassWC(decl, obs string, wc bool) (string, string) {
 	if obs == "" {
 		return decl, "선언" // 게이트 통과 전 = 지금과 같음
 	}
@@ -170,6 +181,9 @@ func effectiveClass(decl, obs string) (string, string) {
 		return decl, "선언-일치"
 	default: // 미선언
 		if obsVictim {
+			if wc {
+				return "", "관측-편승" // 해제하지 않음 — timeWCOn 참조
+			}
 			return "memory", "관측"
 		}
 		if obs == "COMPUTE_BOUND" {
