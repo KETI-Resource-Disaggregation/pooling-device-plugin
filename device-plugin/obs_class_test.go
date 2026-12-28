@@ -94,3 +94,92 @@ func TestEffectiveClassWithObservation(t *testing.T) {
 		t.Errorf("memory 로 선언한 작업이 풀리지 않는다: %v", d)
 	}
 }
+
+// feed drives adoptObs with a sequence ("." = 근거 없음) and returns the adopted value after each step.
+func feed(w *blessFeederWirer, seq ...string) []string {
+	out := make([]string, 0, len(seq))
+	for _, r := range seq {
+		if r == "." {
+			r = ""
+		}
+		out = append(out, w.adoptObs("d", r))
+	}
+	return out
+}
+
+func rep(v string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = v
+	}
+	return out
+}
+
+func TestAdoptObs(t *testing.T) {
+	const M, C = "MEMORY_BOUND", "COMPUTE_BOUND"
+	mk := func() *blessFeederWirer { return newBlessFeederWirer(t.TempDir(), nil, nil, 178) }
+	last := func(x []string) string { return x[len(x)-1] }
+
+	// 연속 확인: 4번까지는 채택하지 않고 5번째에 채택함
+	w := mk()
+	if got := feed(w, rep(M, obsHoldTicks-1)...); last(got) != "" {
+		t.Errorf("%d번째에 이미 채택: %v", obsHoldTicks-1, got)
+	}
+	if got := feed(w, M); got[0] != M {
+		t.Errorf("%d번 이어졌는데 채택하지 않음: %v", obsHoldTicks, got)
+	}
+	// 한 번 비는 것은 유예함 — 이후 값이 돌아오면 그대로 이어짐
+	if got := feed(w, ".", M, M, ".", ".", M); last(got) != M || got[0] != M || got[4] != M {
+		t.Errorf("잠깐 빈 관측에 채택을 거뒀다: %v", got)
+	}
+	// 5번 연속으로 비면 철회함
+	if got := feed(w, rep(".", obsHoldTicks)...); got[obsHoldTicks-2] != M || last(got) != "" {
+		t.Errorf("빈 관측 %d회: %v", obsHoldTicks, got)
+	}
+	// 철회한 뒤 다시 채택하려면 처음부터 5번 필요함
+	if got := feed(w, rep(M, obsHoldTicks)...); got[obsHoldTicks-2] != "" || last(got) != M {
+		t.Errorf("재채택: %v", got)
+	}
+	// 반대 관측은 한 번에 철회하고, 새 값은 5번 이어져야 채택함
+	if got := feed(w, rep(C, obsHoldTicks)...); got[0] != "" || got[obsHoldTicks-2] != "" || last(got) != C {
+		t.Errorf("뒤집힘: %v", got)
+	}
+	// REVERT 는 바로 철회함
+	w = mk()
+	feed(w, rep(M, obsHoldTicks)...)
+	if got := feed(w, obsRevert); got[0] != "" {
+		t.Errorf("REVERT 인데 남음: %v", got)
+	}
+	// 채택 전에 비면 연속 확인을 처음부터 다시 셈
+	w = mk()
+	if got := feed(w, M, M, M, M, ".", M, M, M, M); last(got) != "" {
+		t.Errorf("끊긴 관측을 이어 셌다: %v", got)
+	}
+	// 번갈아 바뀌는 관측(M · C)은 채택되지 않음
+	w = mk()
+	seq := []string{}
+	for i := 0; i < 20; i++ {
+		seq = append(seq, M, C)
+	}
+	for i, v := range feed(w, seq...) {
+		if v != "" {
+			t.Fatalf("%d번째에 흔들리는 관측을 채택: %q", i, v)
+		}
+	}
+}
+
+func TestRevertValueIsRead(t *testing.T) {
+	old := scannerLink
+	scannerLink = true
+	defer func() { scannerLink = old }()
+	d := t.TempDir()
+	os.WriteFile(filepath.Join(d, "obs_class"), []byte("REVERT"), 0o644)
+	if c, stale := readObsClassAge(d, time.Now()); c != obsRevert || stale {
+		t.Errorf("REVERT: (%q, %v)", c, stale)
+	}
+	// effectiveClass 에는 REVERT 가 전달되지 않음 — adoptObs 가 "" 로 바꿈
+	w := newBlessFeederWirer(d, nil, nil, 178)
+	if got := w.adoptObs("x", obsRevert); got != "" {
+		t.Errorf("adoptObs(REVERT)=%q", got)
+	}
+}

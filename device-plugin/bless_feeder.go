@@ -74,6 +74,8 @@ type blessFeederWirer struct {
 	//   lastSwitch: devID → 마지막 모드 전환 시각(틱). DWELL 이내면 바꾸지 않는다.
 	obsSeen    map[string]string
 	obsHold    map[string]int
+	obsAdopted map[string]string // 채택해 사용 중인 관측
+	obsMiss    map[string]int    // 채택한 뒤 관측이 연속으로 빈 횟수
 	lastSwitch map[string]int64
 	tick       int64
 	// 관측 class 기록 자리에 선언 class 와 같은 위생을 옮긴다.
@@ -127,10 +129,58 @@ func readObsClassAge(dir string, now time.Time) (string, bool) {
 	}
 	c := strings.TrimSpace(string(b))
 	switch c {
-	case "COMPUTE_BOUND", "MEMORY_BOUND", "MIXED":
+	case "COMPUTE_BOUND", "MEMORY_BOUND", "MIXED", obsRevert:
 		return c, false
 	}
 	return "", false // UNKNOWN 포함 — 근거 없음으로 취급
+}
+
+// obsRevert: 스캐너가 게이트 해제를 즉시 되돌리도록 보내는 값(이행 확인 — scan_loop._fulfillment).
+//   UNKNOWN(이번 스캔에 근거 없음)과 구분함 — UNKNOWN 은 몇 번 유예하고, REVERT 는 바로 적용함.
+const obsRevert = "REVERT"
+
+// adoptObs folds one raw observation into the adopted one.
+//   채택     : 같은 관측이 obsHoldTicks 번 이어지면 채택함.
+//   근거 없음 : 채택한 뒤 관측이 한두 번 비는 것은 유예하고, obsHoldTicks 번 이어지면 철회함
+//              (일시적인 공백으로 게이트가 다시 걸리지 않게 함).
+//   반대 관측 : 채택한 값과 다른 관측이 오면 바로 철회함(선언만 사용하는 상태로 복귀).
+//   REVERT  : 바로 철회함. 유효 시간이 지난 파일도 호출자가 REVERT 로 전달함.
+func (w *blessFeederWirer) adoptObs(devID, raw string) string {
+	switch {
+	case raw == obsRevert:
+		delete(w.obsAdopted, devID)
+		delete(w.obsSeen, devID)
+		delete(w.obsHold, devID)
+		delete(w.obsMiss, devID)
+	case raw != "":
+		delete(w.obsMiss, devID)
+		if w.obsSeen[devID] == raw {
+			w.obsHold[devID]++
+		} else {
+			w.obsSeen[devID] = raw
+			w.obsHold[devID] = 1
+		}
+		if a := w.obsAdopted[devID]; a != "" && a != raw {
+			delete(w.obsAdopted, devID)
+		}
+		if w.obsHold[devID] >= obsHoldTicks {
+			w.obsAdopted[devID] = raw
+		}
+	default:
+		if w.obsAdopted[devID] == "" {
+			delete(w.obsSeen, devID) // 아직 채택 전 — 연속 확인을 처음부터 다시 셈
+			delete(w.obsHold, devID)
+			break
+		}
+		w.obsMiss[devID]++
+		if w.obsMiss[devID] >= obsHoldTicks {
+			delete(w.obsAdopted, devID)
+			delete(w.obsSeen, devID)
+			delete(w.obsHold, devID)
+			delete(w.obsMiss, devID)
+		}
+	}
+	return w.obsAdopted[devID]
 }
 
 // readObsClass reads the scanner's observed classification (유효 시간이 지난 파일은 근거 없음으로 처리).
@@ -232,6 +282,8 @@ func newBlessFeederWirer(sockDir string, ctrl *ControllerClient,
 		registeredSock: make(map[string]string),
 		obsSeen:    make(map[string]string),
 		obsHold:    make(map[string]int),
+		obsAdopted: make(map[string]string),
+		obsMiss:    make(map[string]int),
 		lastSwitch: make(map[string]int64),
 		effReason:  make(map[string]string),
 		obsStale:   make(map[string]bool),
@@ -300,6 +352,9 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 					log.Printf("[bless-feeder] %s 의 obs_class 갱신이 다시 보인다", devID)
 				}
 				w.obsStale[devID] = stale
+			}
+			if stale {
+				obs = obsRevert // 스캐너 중단 — 유효 시간을 이미 넘겼으므로 바로 선언만 사용함
 			}
 			out[devID] = scanned{sock: sock, units: u,
 				class: readClass(filepath.Join(w.sockDir, devID)),
@@ -460,21 +515,8 @@ func (w *blessFeederWirer) reconcile() {
 	w.tick++
 	for devID, s := range live {
 		// 관측이 obsHoldTicks 연속으로 같아야 채택한다.
-		obs := s.obs
-		if obs != "" {
-			if w.obsSeen[devID] == obs {
-				w.obsHold[devID]++
-			} else {
-				w.obsSeen[devID] = obs
-				w.obsHold[devID] = 1
-			}
-			if w.obsHold[devID] < obsHoldTicks {
-				obs = "" // 아직 안정 미확인 — 선언만 본다
-			}
-		} else {
-			delete(w.obsSeen, devID)
-			delete(w.obsHold, devID)
-		}
+		//   채택한 뒤 관측이 잠시 비는 것은 유예함(adoptObs 참조).
+		obs := w.adoptObs(devID, s.obs)
 		eff, why := effectiveClass(s.class, obs)
 		classes[devID] = eff
 		reasons[devID] = why
@@ -534,7 +576,9 @@ func (w *blessFeederWirer) reconcile() {
 		}
 		// DWELL — 전환 직후 재전환을 막는다. 첫 배치는 막지 않는다
 		//   (아직 arm 상태가 없으면 게이트가 아예 안 걸린다 = 시간 축 사망).
-		if _, decided := w.armed[devID]; decided && scannerLink {
+		// DWELL 은 해제하는 방향에만 적용함. 게이트를 다시 거는 방향(안전 방향)은
+		//   바로 적용하고, 다시 해제하는 것만 천천히 함.
+		if _, decided := w.armed[devID]; decided && scannerLink && !arm {
 			if last, ok := w.lastSwitch[devID]; ok && w.tick-last < obsDwellTicks {
 				continue
 			}
@@ -590,6 +634,8 @@ func (w *blessFeederWirer) reconcileVanished(live map[string]scanned) {
 			//     앞 파드의 값이 남아 사고가 났다. 같은 실수를 옮기지 않는다.
 			delete(w.obsSeen, devID)
 			delete(w.obsHold, devID)
+			delete(w.obsAdopted, devID)
+			delete(w.obsMiss, devID)
 			delete(w.lastSwitch, devID)
 			delete(w.effReason, devID)
 			delete(w.obsStale, devID)
