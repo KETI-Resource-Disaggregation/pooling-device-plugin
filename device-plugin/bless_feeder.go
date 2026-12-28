@@ -79,6 +79,8 @@ type blessFeederWirer struct {
 	// 관측 class 기록 자리에 선언 class 와 같은 위생을 옮긴다.
 	//   effReason: devID → 마지막 유효 class 사유(이벤트 중복 발행 억제)
 	effReason map[string]string
+	// devID → obs_class 유효 시간 초과를 이미 알렸는지 여부(상태가 바뀔 때만 로그)
+	obsStale map[string]bool
 	// devID → 등록에 쓴 소켓 경로. 경로가 바뀌면 재등록한다.
 	//   근본 원인(실측): devID 는 재사용되고 종료된 파드의 bless-*.sock 파일이 디렉터리에
 	//     남는다. Allocate 직후(새 파드의 libbless 가 아직 소켓을 만들기 전) 스캔이 돌면
@@ -98,22 +100,43 @@ type blessFeederWirer struct {
 // 통과한 뒤에만 생긴다 — 통과 전에는 파일이 없고, 없으면 선언만 본다.
 var scannerLink = os.Getenv("KRAKEN_SCANNER_LINK") == "1"
 
-// readObsClass reads the scanner's observed classification.
-// 미생성/미지원 값 = "" → 선언 경로 그대로.
-func readObsClass(dir string) string {
+// obsMaxAge: obs_class 의 유효 시간.
+//   스캐너(scan_loop)는 값이 같아도 매 스캔(2 s) 파일을 다시 기록함(하트비트). 유효 시간이 지난 파일은
+//   스캐너가 종료되었거나 해당 작업을 더 이상 관측하지 않는다는 뜻이므로 선언만 사용함.
+//   기준 = 스캔 주기 × 3(feeder 임대 · Agent 권고의 유효 시간과 같은 방식)
+const obsMaxAge = 3 * feederScanInterval
+
+// readObsClassAge reads the scanner's observed classification with freshness.
+// 반환: (class, stale). 파일이 없거나 지원하지 않는 값이면 "" → 선언 경로 사용. stale=true 는 파일이
+// 있으나 obsMaxAge 를 넘겼다는 뜻이며 호출자가 한 번 알림.
+func readObsClassAge(dir string, now time.Time) (string, bool) {
 	if !scannerLink {
-		return ""
+		return "", false
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "obs_class"))
+	p := filepath.Join(dir, "obs_class")
+	fi, err := os.Stat(p)
 	if err != nil {
-		return ""
+		return "", false
+	}
+	if now.Sub(fi.ModTime()) > obsMaxAge {
+		return "", true
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", false
 	}
 	c := strings.TrimSpace(string(b))
 	switch c {
 	case "COMPUTE_BOUND", "MEMORY_BOUND", "MIXED":
-		return c
+		return c, false
 	}
-	return "" // UNKNOWN 포함 — 근거 없음으로 취급
+	return "", false // UNKNOWN 포함 — 근거 없음으로 취급
+}
+
+// readObsClass reads the scanner's observed classification (유효 시간이 지난 파일은 근거 없음으로 처리).
+func readObsClass(dir string) string {
+	c, _ := readObsClassAge(dir, time.Now())
+	return c
 }
 
 // effectiveClass merges declaration and observation (설계 전제 3).
@@ -197,6 +220,7 @@ func newBlessFeederWirer(sockDir string, ctrl *ControllerClient,
 		obsHold:    make(map[string]int),
 		lastSwitch: make(map[string]int64),
 		effReason:  make(map[string]string),
+		obsStale:   make(map[string]bool),
 	}
 }
 
@@ -252,9 +276,20 @@ func (w *blessFeederWirer) scan() map[string]scanned {
 		// 은 bash 의 자식) bless-1.sock 이 아니다. bless-1.sock 하드코딩은 그런
 		// 워크로드(실 추론 등)를 놓쳐 무게이트가 됐다. 소켓 파일 아무거나 매칭.
 		if sock := findBlessSock(filepath.Join(w.sockDir, devID)); sock != "" {
+			obs, stale := readObsClassAge(filepath.Join(w.sockDir, devID), time.Now())
+			// 유효 시간이 지난 관측은 상태가 바뀔 때 한 번씩 알림.
+			if stale != w.obsStale[devID] {
+				if stale {
+					log.Printf("[bless-feeder][경고] %s 의 obs_class 가 %s 넘게 갱신되지 않았다 — "+
+						"스캐너가 멈춘 것으로 보고 선언만 본다", devID, obsMaxAge)
+				} else {
+					log.Printf("[bless-feeder] %s 의 obs_class 갱신이 다시 보인다", devID)
+				}
+				w.obsStale[devID] = stale
+			}
 			out[devID] = scanned{sock: sock, units: u,
 				class: readClass(filepath.Join(w.sockDir, devID)),
-				obs:   readObsClass(filepath.Join(w.sockDir, devID))}
+				obs:   obs}
 		}
 	}
 	return out
@@ -543,6 +578,7 @@ func (w *blessFeederWirer) reconcileVanished(live map[string]scanned) {
 			delete(w.obsHold, devID)
 			delete(w.lastSwitch, devID)
 			delete(w.effReason, devID)
+			delete(w.obsStale, devID)
 			// 디스크의 관측 산출물도 지운다 — 다음 파드가 앞 파드의 분류를 물려받지
 			// 않게 한다(파일이 남으면 게이트 통과 전인데 통과한 것처럼 보인다).
 			for _, f := range []string{"obs_class", "obs_meta.json"} {

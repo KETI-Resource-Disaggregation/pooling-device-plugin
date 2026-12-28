@@ -109,10 +109,12 @@ spec:
             # 게이트 전환 횟수 · 대기 시간 계측 — /feeder/occupancy 의 gate_wait(_us)
             - name: KRAKEN_GATE_METRICS
               value: "1"
-            # Deep Scanner 관측 연결 — 기본 꺼짐(opt-in).
+            # 워크로드 분석기의 관측 연결.
             #   꺼지면 obs_class 를 읽지 않아 기존 동작과 한 비트도 다르지 않다.
+            #   기본 켜짐 — 선언이 없는 작업도 관측으로 Colocation 정책을 적용받음.
+            #   스캐너가 중단되면(obs_class 가 6 s 넘게 갱신되지 않으면) 선언만 사용함.
             - name: KRAKEN_SCANNER_LINK
-              value: "0"
+              value: "1"
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
