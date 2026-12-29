@@ -209,10 +209,7 @@ spec:
               readOnly: true
 
         # ── ③ feedback (④ 간섭 제어 상주) ────────────────────
-        #   기본 = 관측 전용(KRAKEN_FEEDBACK=0): 판정·/healthz(:18081)·유지율
-        #   보고만 하고 actuate 하지 않는다. 6부 판정 — G1(재현)이 현
-        #   배율 1.35(Σ최대 1.348)에서 성립하지 않아 개입 활성의 근거가 없다.
-        #   개입은 KRAKEN_FEEDBACK=1 로 opt-in(k=1.7, 유래).
+        #   판정 · /healthz(:18081) · 유지율 보고 + 개입(KRAKEN_FEEDBACK=1, k=1.7).
         #   죽거나 재기동해도 안전: 몫 적용은 임대라 3초 내 계약 복귀,
         #   재기동은 기준선을 새로 잡는다(G4 실측 2.57s·BASE_LOCK 신규).
         - name: feedback
@@ -220,8 +217,11 @@ spec:
           imagePullPolicy: IfNotPresent
           command: ["/opt/kraken/entrypoint-feedback.sh"]
           env:
+            # 기본 켜짐 — 보호 대상 서비스의 지연이 단독 실행 시의 1.7배를 넘는 상태가 이어질 때만 배치 작업의
+            #   몫을 계약 대비 0.7 → 0.5 → 0.4 로 줄이고, 회복되면 계약으로 되돌림. 평소에는 아무 명령도 보내지
+            #   않으며 와이어러가 건 게이트를 해제하지 않음. "0" = 관측만.
             - name: KRAKEN_FEEDBACK
-              value: "0"
+              value: "1"
           volumeMounts:
             - name: kraken-state
               mountPath: /var/lib/kraken
