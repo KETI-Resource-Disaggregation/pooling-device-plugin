@@ -260,6 +260,23 @@ spec:
             - name: kraken-state
               mountPath: /var/lib/kraken
 
+        # ── ⑥ agent (운영 권고) ──────────────────
+        #   관측 → 규칙 판정 → 권고만 수행함(몫 · 배율 · 모드는 변경하지 않음).
+        #   최근 권고 = GET :8090/agent/advice, 판정이 바뀌면 K8s Event AgentAdvice.
+        #   목표는 KRAKEN_AGENT_GOAL(기본) 또는 /var/lib/kraken/agent_goal 파일(운영 중 변경).
+        - name: agent
+          image: kraken-device-plugin:exp197f
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/kraken/entrypoint-agent.sh"]
+          env:
+            - name: KRAKEN_AGENT
+              value: "1"
+            - name: KRAKEN_AGENT_GOAL
+              value: throughput
+          volumeMounts:
+            - name: kraken-state
+              mountPath: /var/lib/kraken
+
         # ── ⑦ npu-gate (NPU 요청 게이트) ────────────────
         #   keti.re.kr/npu-qwen25 슬롯을 할당받은 파드의 추론 요청을 몫에 따라 순서를 정해 처리함(HTTP :18200).
         #   이 컨테이너는 NPU 를 직접 사용하지 않음. 테넌트가 생기면 처리기 파드(kraken-npu-runner-qwen25,
